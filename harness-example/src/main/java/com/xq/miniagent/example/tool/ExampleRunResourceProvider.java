@@ -8,7 +8,6 @@ import com.xq.miniagent.example.mcp.McpClient;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
-import tools.jackson.databind.node.ObjectNode;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -62,12 +61,11 @@ public class ExampleRunResourceProvider implements RunResourceProvider {
             names.add(tool.Definition().name());
         }
         // 保留远端工具的原名，模型使用转换后的唯一名称。
-        for (ObjectNode remote : mcpClient.ListTools()) {
-            String remoteName = remote.get("name").stringValue();
+        for (ToolDefinition remote : mcpClient.ListTools()) {
+            String remoteName = remote.name();
             String name = ModelName(remoteName, names);
             names.add(name);
-            ToolDefinition definition = new ToolDefinition(name, remote.path("description").stringValue(remoteName),
-                    remote.get("inputSchema").toString());
+            ToolDefinition definition = new ToolDefinition(name, remote.description(), remote.parametersJson());
             tools.add(new McpTool(definition, remoteName, mcpClient, arguments));
         }
     }
@@ -92,7 +90,12 @@ public class ExampleRunResourceProvider implements RunResourceProvider {
         return name;
     }
 
-    /** 一次任务持有的技能文本、可用工具和需要关闭的连接。 */
+    /**
+     * 一次任务持有的资源。
+     * @param skill 技能正文
+     * @param tools 已绑定本次会话的工具列表
+     * @param mcpClient 任务结束时需要关闭的远端客户端
+     */
     private record Resources(String skill, List<Tool> tools, McpClient mcpClient) implements RunResources {
 
         /** 返回任务指定的技能文本。 */

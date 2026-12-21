@@ -91,8 +91,12 @@ public final class ReActAgent implements Agent {
             List<ToolDefinition> definitions = round == maxRounds ? List.of() : tools.Definitions();
             logger.log(System.Logger.Level.INFO, "traceId={0} round={1} 请求模型", traceId, round);
             ModelReply reply = chatModel.Chat(context.Messages(chatModel, definitions), definitions);
-            inputTokens += reply.inputTokens();
-            outputTokens += reply.outputTokens();
+            try {
+                inputTokens = Math.addExact(inputTokens, reply.inputTokens());
+                outputTokens = Math.addExact(outputTokens, reply.outputTokens());
+            } catch (ArithmeticException exception) {
+                throw new IllegalStateException("模型累计用量超出支持的范围。", exception);
+            }
             estimated = estimated || reply.estimated();
             BigDecimal cost = options.Cost(inputTokens, outputTokens);
             logger.log(System.Logger.Level.INFO,
@@ -112,7 +116,7 @@ public final class ReActAgent implements Agent {
             for (ToolCall call : calls) {
                 ToolResult result = tools.Execute(call);
                 String status = result.success() ? "成功" : "失败";
-                String name = call.name().matches("[A-Za-z0-9_-]{1,64}") ? call.name() : "无效工具名";
+                String name = tools.DisplayName(call.name());
                 steps.add("工具 " + name + " " + status);
                 logger.log(System.Logger.Level.INFO, "traceId={0} round={1} tool={2} status={3}",
                         traceId, round, name, status);

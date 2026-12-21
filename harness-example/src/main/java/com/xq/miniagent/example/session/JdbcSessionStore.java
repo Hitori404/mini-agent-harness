@@ -49,7 +49,7 @@ public class JdbcSessionStore implements SessionStore {
      * 按时间顺序读取尚未压缩的完整对话。
      *
      * @param sessionId 会话标识
-     * @param compressedThrough 已进入摘要的最后一轮序号
+     * @param compressedThrough 已进入摘要的最后一轮问答序号
      * @return 当前会话的近期问答
      */
     @Override

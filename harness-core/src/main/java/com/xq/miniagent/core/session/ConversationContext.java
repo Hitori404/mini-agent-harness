@@ -38,6 +38,9 @@ public class ConversationContext {
         this.skill = skill;
         this.contextTokens = contextTokens;
         this.longMemory = Remember(sessionMemory.longMemory(), message.strip());
+        if (TokenCounter.Estimate(longMemory) > contextTokens / 4) {
+            throw new IllegalArgumentException("长期记忆超过上下文预算的四分之一，请缩短记忆或提高输入预算。");
+        }
         current.add(ChatMessage.Text("user", message));
     }
 
@@ -59,11 +62,7 @@ public class ConversationContext {
         if (("\n" + previous + "\n").contains("\n" + note + "\n")) {
             return previous;
         }
-        String updated = (previous + "\n" + note).strip();
-        if (TokenCounter.Estimate(updated) > contextTokens / 4) {
-            throw new IllegalArgumentException("长期记忆超过上下文预算的四分之一，请缩短要记住的内容。");
-        }
-        return updated;
+        return (previous + "\n" + note).strip();
     }
 
     /**
@@ -94,6 +93,7 @@ public class ConversationContext {
             if (!ShortenToolResult()) {
                 throw new IllegalArgumentException("本轮输入超过上下文预算，请缩短消息、技能或工具内容。");
             }
+            messages = Assemble();
         }
         return messages;
     }
@@ -165,15 +165,12 @@ public class ConversationContext {
     }
 
     /**
-     * 将工具结果与原调用关联，为后续模型回复留出上下文空间。
+     * 将工具结果与原调用关联，组装下一轮完整输入时再判断是否需要截短。
      *
      * @param callId 模型分配的工具调用编号
      * @param result 工具输出或失败原因
      */
     public void AddToolResult(String callId, String result) {
-        if (TokenCounter.Estimate(result) > contextTokens / 4) {
-            result = Excerpt(result, contextTokens / 4) + "（工具结果已截短）";
-        }
         current.add(ChatMessage.ToolOutput(callId, result));
     }
 

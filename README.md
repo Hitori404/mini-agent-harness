@@ -19,6 +19,8 @@ AgentResult result = agent.Run(request, UUID.randomUUID().toString());
 
 同一应用共享一个 Agent 实例，按 `sessionId` 继续对话。一次任务最多请求模型 8 次，最后一次只接受最终回答。每个工具调用按编号接收一个结果，工具报错也会交给模型。任务成功时一起保存记忆和问答。已完成的文件或远程操作不会随数据库事务回滚。
 
+自定义工具通过 `Tool.Definition()` 提供名称、用途和参数结构，通过 `Execute(argumentsJson)` 返回文本。可向模型反馈的参数或操作错误请抛出 `ToolFailure`。其他程序异常将终止任务。
+
 ## 启动示例
 
 准备 MySQL 8.0.19 或更新版本。首次使用先在 MySQL 创建数据库。应用启动时执行[建表脚本](harness-example/src/main/resources/schema.sql)，连接账户需有建表、外键、查询、插入和更新权限。

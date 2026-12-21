@@ -10,6 +10,7 @@ import com.xq.miniagent.core.session.SessionStore;
 import com.xq.miniagent.core.tool.Tool;
 import com.xq.miniagent.core.tool.ToolCall;
 import com.xq.miniagent.core.tool.ToolDefinition;
+import com.xq.miniagent.core.tool.ToolFailure;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -23,7 +24,7 @@ class AgentRunTest {
 
     private final ScriptedModel model = new ScriptedModel();
     private final MemoryStore store = new MemoryStore();
-    private final Resources resources = new Resources();
+    private final TestResources resources = new TestResources();
     private final Agent agent = new ReActAgent(model, store, resources,
             new AgentOptions(2048, new BigDecimal("2.5"), BigDecimal.TEN));
 
@@ -44,9 +45,11 @@ class AgentRunTest {
     /** 一个自定义工具的两次调用独立配对，失败结果也要交回模型。 */
     @Test
     void PairsToolResultsAndAccumulatesUsage() {
-        resources.tools = List.of(new EchoTool());
-        List<ToolCall> calls = List.of(new ToolCall("a", "echo", "{\"v\":1}"),
-                new ToolCall("b", "echo", "{}"));
+        EchoTool tool = new EchoTool();
+        tool.name = "note.read";
+        resources.tools = List.of(tool);
+        List<ToolCall> calls = List.of(new ToolCall("a", "note.read", "{\"v\":1}"),
+                new ToolCall("b", "note.read", "{}"));
         model.replies.add(new ModelReply(new ChatMessage("assistant", null, calls, null), 120, 20, false));
         model.replies.add(new ModelReply(ChatMessage.Text("assistant", "完成"), 80, 20, true));
         AgentResult result = agent.Run(new AgentRequest("study", "执行两次", null), "task");
@@ -59,7 +62,43 @@ class AgentRunTest {
         assertEquals(ChatMessage.ToolOutput("a", "{\"v\":1}"), model.input.get(3));
         assertEquals("b", model.input.getLast().toolCallId());
         assertTrue(model.input.getLast().content().contains("缺少参数"));
+        assertEquals("工具 note.read 成功", result.steps().get(1));
         assertEquals(1, store.turns.size());
+    }
+
+    /** 多个结果各自不长但合计超过预算时，截短正文后仍可按编号继续问答。 */
+    @Test
+    void FitsMultipleToolResultsWithoutLosingIdsOrArguments() {
+        resources.tools = List.of(new EchoTool());
+        String arguments = "{\"v\":\"" + "字".repeat(190) + "\"}";
+        List<ToolCall> calls = new ArrayList<>();
+        // 合计体积超过本次任务的预算，原始调用参数仍然必须全部保留。
+        for (int index = 0; index < 4; index++) {
+            calls.add(new ToolCall("call-" + index, "echo", arguments));
+        }
+        model.replies.add(new ModelReply(new ChatMessage("assistant", null, calls, null), 10, 1, false));
+        model.replies.add(new ModelReply(ChatMessage.Text("assistant", "已处理"), 10, 1, false));
+        AgentResult result = agent.Run(new AgentRequest("study", "处理四次", null), "truncate");
+        assertEquals("已处理", result.reply());
+        assertTrue(model.EstimateInput(model.input, model.available) <= 2048);
+        assertEquals(calls, model.input.get(2).toolCalls());
+        assertTrue(model.input.toString().contains("工具结果已截短"));
+        // 短结果也必须留在原来的调用后面。
+        for (int index = 0; index < calls.size(); index++) {
+            assertEquals(calls.get(index).id(), model.input.get(index + 3).toolCallId());
+        }
+    }
+
+    /** 单份工具结果占用超过四分之一预算时，只要总量能容纳就保留全文。 */
+    @Test
+    void KeepsFullToolOutputWhenTheWholeRequestFits() {
+        resources.tools = List.of(new EchoTool());
+        String arguments = "{\"v\":\"" + "字".repeat(530) + "\"}";
+        ToolCall call = new ToolCall("only", "echo", arguments);
+        model.replies.add(new ModelReply(new ChatMessage("assistant", null, List.of(call), null), 10, 1, false));
+        model.replies.add(new ModelReply(ChatMessage.Text("assistant", "已处理"), 10, 1, false));
+        agent.Run(new AgentRequest("study", "回显", null), "keep");
+        assertEquals(ChatMessage.ToolOutput("only", arguments), model.input.getLast());
     }
 
     /** 第八轮仍要求工具时停止，释放资源并丢弃本次未提交的记忆。 */
@@ -102,22 +141,78 @@ class AgentRunTest {
         assertEquals(1, store.memory.compressedThrough());
     }
 
-    /** 测试中由调用者登记的工具，模拟一次成功和一次参数错误。 */
+    /** 调低预算后，旧记忆也必须满足新上限。拒绝本次任务时保留已有数据。 */
+    @Test
+    void ChecksRestoredMemoryAgainstTheCurrentBudget() {
+        String note = "字".repeat(300);
+        model.replies.add(new ModelReply(ChatMessage.Text("assistant", "已记住"), 10, 1, false));
+        agent.Run(new AgentRequest("study", "记住：" + note, null), "remember");
+        Agent smaller = new ReActAgent(model, store, resources, new AgentOptions(1024, null, null));
+        try {
+            smaller.Run(new AgentRequest("study", "继续", null), "continue");
+            fail("应拒绝超出当前记忆上限的请求");
+        } catch (IllegalArgumentException exception) {
+            assertTrue(exception.getMessage().contains("长期记忆"));
+        }
+        assertEquals(note, store.memory.longMemory());
+        assertEquals(1, store.turns.size());
+    }
+
+    /** 工具内部的未预期异常应该中断任务，禁止将内部消息反馈给模型。 */
+    @Test
+    void AbortsOnUnexpectedToolError() {
+        resources.tools = List.of(new EchoTool());
+        ToolCall call = new ToolCall("a", "echo", "{\"error\":true}");
+        model.replies.add(new ModelReply(new ChatMessage("assistant", null, List.of(call), null), 15, 2, false));
+        model.replies.add(new ModelReply(ChatMessage.Text("assistant", "不应继续"), 20, 1, false));
+        try {
+            agent.Run(new AgentRequest("study", "执行", null), "bug");
+            fail("工具程序异常后不应继续请求模型");
+        } catch (RuntimeException exception) {
+            assertFalse(exception.getMessage().contains("内部错误"));
+        }
+        assertEquals(1, resources.closed);
+        assertTrue(store.turns.isEmpty());
+    }
+
+    /** 两轮合法用量的合计溢出时，禁止把负数和错误费用写入会话。 */
+    @Test
+    void RejectsOverflowingUsage() {
+        resources.tools = List.of(new EchoTool());
+        ToolCall call = new ToolCall("a", "echo", "{\"v\":1}");
+        model.replies.add(new ModelReply(new ChatMessage("assistant", null, List.of(call), null),
+                Long.MAX_VALUE, 1, false));
+        model.replies.add(new ModelReply(ChatMessage.Text("assistant", "结束"), 1, 1, false));
+        try {
+            agent.Run(new AgentRequest("study", "执行", null), "overflow");
+            fail("不应保存溢出后的费用");
+        } catch (IllegalStateException exception) {
+            assertTrue(exception.getMessage().contains("用量"));
+        }
+        assertTrue(store.turns.isEmpty());
+        assertEquals(1, resources.closed);
+    }
+
+    /** 测试中由调用者登记的工具，模拟成功、参数错误和内部错误。 */
     private static final class EchoTool implements Tool {
         int executed;
+        String name = "echo";
 
         /** 返回测试工具定义。 */
         @Override
         public ToolDefinition Definition() {
-            return new ToolDefinition("echo", "回显", "{\"type\":\"object\"}");
+            return new ToolDefinition(name, "回显", "{\"type\":\"object\"}");
         }
 
         /** 返回 argumentsJson，空对象时报告缺少参数。 */
         @Override
         public String Execute(String argumentsJson) {
             executed++;
+            if ("{\"error\":true}".equals(argumentsJson)) {
+                throw new IllegalStateException("内部错误");
+            }
             if ("{}".equals(argumentsJson)) {
-                throw new IllegalArgumentException("缺少参数");
+                throw new ToolFailure("缺少参数");
             }
             return argumentsJson;
         }
@@ -129,7 +224,7 @@ class AgentRunTest {
         List<ChatMessage> input;
         List<ToolDefinition> available;
 
-        /** 保存本次消息，返回下一条预设回复。 */
+        /** 保存模型收到的 messages 和可用工具 definitions，返回下一条预设回复。 */
         @Override
         public ModelReply Chat(List<ChatMessage> messages, List<ToolDefinition> definitions) {
             input = List.copyOf(messages);
@@ -137,7 +232,7 @@ class AgentRunTest {
             return replies.removeFirst();
         }
 
-        /** 按文本长度估算输入，便于构造超预算的任务。 */
+        /** 按 messages 和 definitions 的文本长度估算输入，便于构造超预算的任务。 */
         @Override
         public long EstimateInput(List<ChatMessage> messages, List<ToolDefinition> definitions) {
             return messages.toString().length() + definitions.toString().length();
@@ -149,19 +244,19 @@ class AgentRunTest {
         SessionMemory memory = new SessionMemory("", "", 0);
         final List<ConversationTurn> turns = new ArrayList<>();
 
-        /** 返回测试会话的记忆。 */
+        /** 测试只使用一个 sessionId，返回该会话的记忆。 */
         @Override
         public SessionMemory LoadMemory(String sessionId) {
             return memory;
         }
 
-        /** 按压缩位置返回后续问答。 */
+        /** 对唯一的 sessionId，返回压缩位置 compressedThrough 之后的问答。 */
         @Override
         public List<ConversationTurn> LoadRecent(String sessionId, long compressedThrough) {
             return turns.subList((int) compressedThrough, turns.size());
         }
 
-        /** 一起保留本轮记忆和问答。 */
+        /** 为唯一的 sessionId 一起保存 sessionMemory 和 completedTurn 中的问答。 */
         @Override
         public void Save(String sessionId, SessionMemory sessionMemory, CompletedTurn completedTurn) {
             memory = sessionMemory;
@@ -170,11 +265,11 @@ class AgentRunTest {
     }
 
     /** 为单线程测试提供可替换工具，记录资源是否已关闭。 */
-    private static final class Resources implements RunResourceProvider, RunResources {
+    private static final class TestResources implements RunResourceProvider, RunResources {
         int closed;
         List<Tool> tools = List.of();
 
-        /** 测试会话直接使用这组资源。 */
+        /** 单会话测试不区分 sessionId，也不加载 skill，始终返回这组测试资源。 */
         @Override
         public RunResources Open(String sessionId, String skill) {
             return this;

@@ -1,5 +1,7 @@
 package com.xq.miniagent.example.mcp;
 
+import com.xq.miniagent.core.tool.ToolDefinition;
+import com.xq.miniagent.core.tool.ToolFailure;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tools.jackson.core.JacksonException;
@@ -63,8 +65,8 @@ public class McpClient implements AutoCloseable {
      *
      * @return 含名称、参数定义及可选描述的工具列表，未配置地址时返回空列表
      */
-    public List<ObjectNode> ListTools() {
-        List<ObjectNode> tools = new ArrayList<>();
+    public List<ToolDefinition> ListTools() {
+        List<ToolDefinition> tools = new ArrayList<>();
         if (endpoint == null) {
             return tools;
         }
@@ -81,13 +83,21 @@ public class McpClient implements AutoCloseable {
                         || !tool.path("inputSchema").isObject()) {
                     throw new IllegalStateException("MCP 工具缺少名称或参数定义");
                 }
-                tools.add(definition);
+                String name = definition.get("name").stringValue();
+                tools.add(new ToolDefinition(name, definition.path("description").stringValue(name),
+                        definition.get("inputSchema").toString()));
             }
-            String nextCursor = result.path("nextCursor").stringValue(null);
-            if (nextCursor == null || nextCursor.isEmpty()) {
+            JsonNode cursor = result.path("nextCursor");
+            if (cursor.isMissingNode() || cursor.isNull()) {
                 return tools;
             }
-            params.put("cursor", nextCursor);
+            if (!cursor.isString()) {
+                throw new IllegalStateException("MCP 工具列表的分页游标格式错误");
+            }
+            if (cursor.stringValue().isEmpty()) {
+                return tools;
+            }
+            params.put("cursor", cursor.stringValue());
         }
         throw new IllegalStateException("MCP 工具列表超过 100 页");
     }
@@ -101,21 +111,21 @@ public class McpClient implements AutoCloseable {
      */
     public String Call(String name, ObjectNode arguments) {
         if (endpoint == null) {
-            throw new IllegalStateException("尚未配置 MCP 服务地址");
+            throw new ToolFailure("尚未配置 MCP 服务地址");
         }
         ObjectNode params = objectMapper.createObjectNode();
         params.put("name", name);
         params.set("arguments", arguments);
         JsonNode result = Request("tools/call", params);
         if (result.path("isError").booleanValue(false)) {
-            throw new IllegalStateException("MCP 工具报告执行失败");
+            throw new ToolFailure("MCP 工具报告执行失败");
         }
         if (result.path("structuredContent").isObject()) {
             return result.get("structuredContent").toString();
         }
         JsonNode content = result.path("content");
         if (!content.isArray()) {
-            throw new IllegalStateException("MCP 工具缺少返回内容");
+            throw new ToolFailure("MCP 工具缺少返回内容");
         }
         List<String> text = new ArrayList<>();
         // 保留工具返回的文本顺序，跳过图片等无法作为文本展示的内容。
@@ -125,7 +135,7 @@ public class McpClient implements AutoCloseable {
             }
         }
         if (!content.isEmpty() && text.isEmpty()) {
-            throw new IllegalStateException("MCP 工具没有返回可用的文本或结构化内容");
+            throw new ToolFailure("MCP 工具没有返回可用的文本或结构化内容");
         }
         return String.join("\n", text);
     }
@@ -150,7 +160,7 @@ public class McpClient implements AutoCloseable {
             initialized = false;
             sessionId = null;
         }
-        throw new IllegalStateException("MCP 会话已过期，重新建立会话后仍无法使用");
+        throw new ToolFailure("MCP 会话已过期，重新建立会话后仍无法使用");
     }
 
     /**
@@ -165,10 +175,10 @@ public class McpClient implements AutoCloseable {
         clientInfo.put("version", "0.0.1");
         JsonNode result = Post("initialize", params);
         if (!protocolVersion.equals(result.path("protocolVersion").stringValue(null))) {
-            throw new IllegalStateException("MCP 服务未接受协议版本 " + protocolVersion);
+            throw new ToolFailure("MCP 服务未接受协议版本 " + protocolVersion);
         }
         if (!result.path("capabilities").path("tools").isObject()) {
-            throw new IllegalStateException("MCP 服务未声明工具能力");
+            throw new ToolFailure("MCP 服务未声明工具能力");
         }
         Post("notifications/initialized", objectMapper.createObjectNode());
         initialized = true;
@@ -232,20 +242,20 @@ public class McpClient implements AutoCloseable {
                 return null;
             }
             if (status != 200 || notification) {
-                throw new IllegalStateException("MCP " + method + " 返回异常 HTTP 状态码 " + status);
+                throw new ToolFailure("MCP " + method + " 返回异常 HTTP 状态码 " + status);
             }
             if (firstRequest) {
                 String assignedId = connection.getHeaderField("Mcp-Session-Id");
                 if (assignedId != null && !assignedId.matches("[!-~]+")) {
-                    throw new IllegalStateException("MCP 服务返回了无效的会话编号");
+                    throw new ToolFailure("MCP 服务返回了无效的会话编号");
                 }
                 sessionId = assignedId;
             }
             return ReadResult(connection, request);
         } catch (JacksonException exception) {
-            throw new IllegalStateException("MCP " + method + " 的 JSON 格式错误");
+            throw new ToolFailure("MCP " + method + " 的 JSON 格式错误");
         } catch (IOException exception) {
-            throw new IllegalStateException("MCP " + method + " 连接失败或超时");
+            throw new ToolFailure("MCP " + method + " 连接失败或超时");
         } finally {
             if (connection != null) {
                 connection.disconnect();
@@ -265,10 +275,10 @@ public class McpClient implements AutoCloseable {
             JsonNode response = ReadResponse(inputStream, connection.getContentType());
             if (!"2.0".equals(response.path("jsonrpc").stringValue(null))
                     || !request.get("id").equals(response.get("id"))) {
-                throw new IllegalStateException("MCP 响应的协议或请求编号不匹配");
+                throw new ToolFailure("MCP 响应的协议或请求编号不匹配");
             }
             if (response.has("error") || !response.path("result").isObject()) {
-                throw new IllegalStateException("MCP " + request.get("method").stringValue() + " 请求失败或结果格式错误");
+                throw new ToolFailure("MCP " + request.get("method").stringValue() + " 请求失败或结果格式错误");
             }
             return response.get("result");
         }
@@ -283,14 +293,14 @@ public class McpClient implements AutoCloseable {
      */
     private JsonNode ReadResponse(InputStream inputStream, String contentType) throws IOException {
         if (contentType == null) {
-            throw new IllegalStateException("MCP 响应缺少内容类型");
+            throw new ToolFailure("MCP 响应缺少内容类型");
         }
         String mediaType = contentType.split(";", 2)[0].trim();
         if (mediaType.equalsIgnoreCase("application/json")) {
             return objectMapper.readTree(inputStream);
         }
         if (!mediaType.equalsIgnoreCase("text/event-stream")) {
-            throw new IllegalStateException("MCP 响应需要 JSON 或事件流");
+            throw new ToolFailure("MCP 响应需要 JSON 或事件流");
         }
         BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream, StandardCharsets.UTF_8));
         long deadline = System.nanoTime() + readTimeoutMillis * 1_000_000L;
@@ -311,7 +321,7 @@ public class McpClient implements AutoCloseable {
                 data.setLength(0);
             }
         }
-        throw new IllegalStateException("MCP 事件流未返回当前请求的结果");
+        throw new ToolFailure("MCP 事件流未返回当前请求的结果");
     }
 
     /**

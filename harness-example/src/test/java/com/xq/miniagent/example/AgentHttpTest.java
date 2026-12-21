@@ -29,7 +29,8 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.*;
 
 /** 通过真实 HTTP 入口测试应用，模型和 MCP 仅访问本机，MySQL 使用显式指定的测试库。 */
-@EnabledIfEnvironmentVariable(named = "AGENT_TEST_DB_URL", matches = "jdbc:mysql://.+/mini_agent_harness_test[\\w]*")
+@EnabledIfEnvironmentVariable(named = "AGENT_TEST_DB_URL",
+        matches = "jdbc:mysql://[a-zA-Z0-9.-]+(?::[0-9]+)?/mini_agent_harness_test\\w*")
 class AgentHttpTest implements HttpHandler {
 
     @TempDir
@@ -45,6 +46,7 @@ class AgentHttpTest implements HttpHandler {
     private volatile String remoteName;
     private volatile int released;
     private volatile boolean failDiscovery;
+    private volatile boolean invalidCursor;
 
     /** 在本机随机端口提供模型服务并启动示例。 */
     @BeforeEach
@@ -145,6 +147,15 @@ class AgentHttpTest implements HttpHandler {
         assertEquals(2, released);
     }
 
+    /** 分页游标类型错误时拒绝不完整的工具列表，关闭远端会话。 */
+    @Test
+    void RejectsMalformedDiscoveryCursor() throws Exception {
+        invalidCursor = true;
+        Run(sessionId, "查询工具", null, 502);
+        assertNull(lastInput);
+        assertEquals(1, released);
+    }
+
     /** 返回重复调用编号时拒绝整组操作，不产生远程调用和持久化记忆。 */
     @Test
     void RejectsDuplicateToolCallsBeforeExecution() throws Exception {
@@ -207,6 +218,9 @@ class AgentHttpTest implements HttpHandler {
                 }
                 result.putArray("tools").addObject().put("name", "note.read")
                         .putObject("inputSchema").put("type", "object");
+                if (invalidCursor) {
+                    result.put("nextCursor", 2);
+                }
                 break;
             case "tools/call":
                 remoteName = request.path("params").path("name").stringValue();

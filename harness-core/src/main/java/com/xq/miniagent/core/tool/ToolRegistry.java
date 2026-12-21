@@ -30,6 +30,14 @@ public final class ToolRegistry {
         return definitions;
     }
 
+    /** 显示已登记的 name，移除换行等控制字符，避免把模型任意生成的名称写入日志。 */
+    public String DisplayName(String name) {
+        if (!tools.containsKey(name)) {
+            return "未注册工具";
+        }
+        return name.replaceAll("[\\p{Cc}\\p{Zl}\\p{Zp}]", "_");
+    }
+
     /** 按 toolCall 的名称执行工具，参数和工具执行错误转换为相同编号的失败结果。 */
     public ToolResult Execute(ToolCall toolCall) {
         Tool tool = tools.get(toolCall.name());
@@ -38,8 +46,10 @@ public final class ToolRegistry {
         }
         try {
             return new ToolResult(toolCall.id(), true, tool.Execute(toolCall.argumentsJson()));
-        } catch (IllegalArgumentException | IllegalStateException exception) {
+        } catch (ToolFailure exception) {
             return new ToolResult(toolCall.id(), false, "工具执行失败，" + exception.getMessage());
+        } catch (RuntimeException exception) {
+            throw new RuntimeException("工具执行异常。", exception);
         }
     }
 }

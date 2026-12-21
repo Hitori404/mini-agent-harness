@@ -1,5 +1,6 @@
 package com.xq.miniagent.example.tool;
 
+import com.xq.miniagent.core.tool.ToolFailure;
 import com.xq.miniagent.core.tool.Tool;
 import com.xq.miniagent.core.tool.ToolDefinition;
 import tools.jackson.databind.node.ObjectNode;
@@ -31,12 +32,12 @@ abstract class LocalTool implements Tool {
     public final String Execute(String argumentsJson) {
         ObjectNode parameters = arguments.Parse(argumentsJson);
         if (parameters.size() != fields.size()) {
-            throw new IllegalArgumentException("请按工具定义提供所有必填参数，并移除多余参数");
+            throw new ToolFailure("请按工具定义提供所有必填参数，并移除多余参数");
         }
         // 按登记时的定义检查每个必填字符串。
         for (String field : fields) {
             if (!parameters.path(field).isString()) {
-                throw new IllegalArgumentException("工具参数 " + field + " 必须是字符串");
+                throw new ToolFailure("工具参数 " + field + " 必须是字符串");
             }
         }
         return Execute(parameters);

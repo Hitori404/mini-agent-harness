@@ -1,5 +1,6 @@
 package com.xq.miniagent.example.tool;
 
+import com.xq.miniagent.core.tool.ToolFailure;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
@@ -45,7 +46,7 @@ final class ToolArguments {
      */
     ObjectNode Parse(String arguments) {
         if (arguments == null || arguments.isBlank()) {
-            throw new IllegalArgumentException("工具参数不能为空，无参数时请传 {}");
+            throw new ToolFailure("工具参数不能为空，无参数时请传 {}");
         }
         try {
             JsonNode parameters = objectMapper.reader(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
@@ -54,8 +55,8 @@ final class ToolArguments {
                 return object;
             }
         } catch (JacksonException exception) {
-            throw new IllegalArgumentException("工具参数不是有效的 JSON，请检查格式和重复字段");
+            throw new ToolFailure("工具参数不是有效的 JSON，请检查格式和重复字段");
         }
-        throw new IllegalArgumentException("工具参数必须是 JSON 对象");
+        throw new ToolFailure("工具参数必须是 JSON 对象");
     }
 }
