@@ -1,0 +1,24 @@
+spring:
+  application:
+    name: mini-agent-harness
+  datasource:
+    url: ${AGENT_DB_URL:jdbc:mysql://127.0.0.1:3306/mini_agent_harness}
+    username: ${AGENT_DB_USERNAME:root}
+    password: ${AGENT_DB_PASSWORD:}
+  sql:
+    init:
+      mode: always
+
+server:
+  address: 127.0.0.1
+
+agent:
+  model:
+    url: ${AGENT_MODEL_URL:}
+    name: ${AGENT_MODEL_NAME:}
+    api-key: ${AGENT_MODEL_API_KEY:}
+  mcp-url: ${AGENT_MCP_URL:}
+  workspace: ${AGENT_WORKSPACE:./.mini-agent/workspace}
+  context-tokens: ${AGENT_CONTEXT_TOKENS:8192}
+  input-price: ${AGENT_INPUT_PRICE:}
+  output-price: ${AGENT_OUTPUT_PRICE:}

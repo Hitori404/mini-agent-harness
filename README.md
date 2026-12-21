@@ -1,0 +1,68 @@
+# mini-agent-harness
+
+Java 21 单 Agent 执行框架。普通 Java 程序只需要 [harness-core](harness-core/pom.xml)。[harness-example](harness-example/pom.xml) 提供 Spring Boot HTTP 入口、Chat Completions 客户端、MySQL 存储、文件工具与可选的 MCP 服务。
+
+## 直接使用核心库
+
+```powershell
+.\mvnw.cmd -pl harness-core package
+```
+
+核心库的运行时只依赖 JDK。调用方实现 `ChatModel`、`SessionStore` 和 `RunResourceProvider`，再创建 [ReActAgent](harness-core/src/main/java/com/xq/miniagent/core/ReActAgent.java)。[AgentRunTest](harness-core/src/test/java/com/xq/miniagent/core/AgentRunTest.java) 演示了内存会话、自定义模型和工具。
+
+```java
+AgentOptions options = new AgentOptions(8192, null, null);
+Agent agent = new ReActAgent(chatModel, sessionStore, resourceProvider, options);
+AgentRequest request = new AgentRequest("study", "现在几点？", null);
+AgentResult result = agent.Run(request, UUID.randomUUID().toString());
+```
+
+同一应用共享一个 Agent 实例，按 `sessionId` 继续对话。一次任务最多请求模型 8 次，最后一次只接受最终回答。每个工具调用按编号接收一个结果，工具报错也会交给模型。任务成功时一起保存记忆和问答。已完成的文件或远程操作不会随数据库事务回滚。
+
+## 启动示例
+
+准备 MySQL 8.0.19 或更新版本。首次使用先在 MySQL 创建数据库。应用启动时执行[建表脚本](harness-example/src/main/resources/schema.sql)，连接账户需有建表、外键、查询、插入和更新权限。
+
+```sql
+CREATE DATABASE IF NOT EXISTS mini_agent_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+```
+
+在仓库根目录的 PowerShell 设置本次进程的连接参数。默认连接本机 3306，模型地址需包含完整的 Chat Completions 路径。
+
+```powershell
+$env:AGENT_DB_URL = 'jdbc:mysql://127.0.0.1:3306/mini_agent_harness'
+$env:AGENT_DB_USERNAME = Read-Host 'MySQL 用户名'
+$env:AGENT_DB_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host 'MySQL 密码' -AsSecureString)).Password
+$env:AGENT_MODEL_URL = Read-Host '模型完整 URL'
+$env:AGENT_MODEL_NAME = Read-Host '模型名'
+$env:AGENT_MODEL_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host '模型密钥' -AsSecureString)).Password
+.\mvnw.cmd package
+java -jar harness-example/target/harness-example-0.0.1-SNAPSHOT.jar
+```
+
+在另一个终端调用本机服务。
+
+```powershell
+$body = @{sessionId='study'; message='请调用时间工具告诉我现在几点'} | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8080/agent/run' -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($body))
+```
+
+- 可用 `AGENT_MCP_URL` 配置一个 HTTP MCP 服务。留空时仅启用内置时间、读文件和写文件工具。
+- `AGENT_WORKSPACE` 默认是 `./.mini-agent/workspace`。可选的 `skill` 请求字段指定共享的 `skills/<skill>/SKILL.md`。会话文件分目录存放。
+- `AGENT_CONTEXT_TOKENS` 默认 8192。按每百万 Token 设置 `AGENT_INPUT_PRICE` 和 `AGENT_OUTPUT_PRICE`，缺少任一单价时费用返回 `null`。
+- 服务默认只监听本机。`sessionId` 区分大小写，同一标识可继续对话。原 H2 文件不会自动导入 MySQL。
+
+## 验证
+
+`.\mvnw.cmd test` 默认运行核心库测试和 Spring 组装检查。如需运行真实 HTTP 和 MySQL 联调，在同一 MySQL 实例另建专用库并显式设置测试地址。测试沿用上面的用户名和密码，使用本机模拟的模型和 MCP 服务。测试会向测试库写入随机会话。
+
+```sql
+CREATE DATABASE IF NOT EXISTS mini_agent_harness_test CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+```
+
+```powershell
+$env:AGENT_TEST_DB_URL = 'jdbc:mysql://127.0.0.1:3306/mini_agent_harness_test'
+.\mvnw.cmd verify
+```
+
+未提供测试地址时，MySQL 联调用例会跳过。[测试入口](harness-example/src/test/java/com/xq/miniagent/example/AgentHttpTest.java)只接受名称以 `mini_agent_harness_test` 开头且不带连接参数的专用测试库。

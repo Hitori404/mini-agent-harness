@@ -1,0 +1,21 @@
+package com.xq.miniagent.example.tool;
+
+import tools.jackson.databind.node.ObjectNode;
+
+/** 用相对路径读取当前会话的 UTF-8 文本文件，最大 64 KiB。 */
+final class ReadFileTool extends LocalTool {
+
+    private final Workspace workspace;
+
+    /** 绑定参数解析器 arguments 和会话文件目录 workspace。 */
+    ReadFileTool(ToolArguments arguments, Workspace workspace) {
+        super(arguments, "read_file", "用相对路径读取当前会话的 UTF-8 文本文件，最大 64 KiB", "path");
+        this.workspace = workspace;
+    }
+
+    /** 按 parameters 中的相对路径返回文件正文。 */
+    @Override
+    protected String Execute(ObjectNode parameters) {
+        return workspace.ReadFile(parameters.get("path").stringValue());
+    }
+}
