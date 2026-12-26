@@ -8,9 +8,18 @@ Java 21 单 Agent 执行框架。根工程打包一个 Spring Boot 应用，提�
 .\mvnw.cmd package
 ```
 
-单独的核心 JAR 已停止交付。项目内仍可实现 `ChatModel`、`SessionStore` 和 `RunResourceProvider`，再创建 [ReActAgent](src/main/java/com/xq/miniagent/core/ReActAgent.java)。[AgentRunTest](src/test/java/com/xq/miniagent/core/AgentRunTest.java) 演示了内存会话、自定义模型和工具。
+单独的核心 JAR 已停止交付。项目内仍可实现 `ChatModel`、`SessionStore` 和 `RunResourceProvider`，再创建 [ReActAgent](src/main/java/com/xq/miniagent/agent/ReActAgent.java)。[AgentRunTest](src/test/java/com/xq/miniagent/agent/AgentRunTest.java) 演示了内存会话、自定义模型和工具。
+
+原来的 `com.xq.miniagent.core` 和 `example` 前缀已移除。启动类和配置类位于根包，接口与实现按功能放在一起。迁移项目内 Java 调用时可使用以下导入。
 
 ```java
+import com.xq.miniagent.agent.*;
+import com.xq.miniagent.model.ChatModel;
+import com.xq.miniagent.session.SessionStore;
+import com.xq.miniagent.tool.RunResourceProvider;
+import java.util.UUID;
+
+// 在方法中使用调用方提供的 chatModel、sessionStore 和 resourceProvider。
 AgentOptions options = new AgentOptions(8192, null, null);
 Agent agent = new ReActAgent(chatModel, sessionStore, resourceProvider, options);
 AgentRequest request = new AgentRequest("study", "现在几点？", null);
@@ -67,4 +76,4 @@ $env:AGENT_TEST_DB_URL = 'jdbc:mysql://127.0.0.1:3306/mini_agent_harness_test'
 .\mvnw.cmd verify
 ```
 
-未提供测试地址时，MySQL 联调用例会跳过。[测试入口](src/test/java/com/xq/miniagent/example/AgentHttpTest.java)只接受名称以 `mini_agent_harness_test` 开头且不带连接参数的专用测试库。
+未提供测试地址时，MySQL 联调用例会跳过。[测试入口](src/test/java/com/xq/miniagent/AgentHttpTest.java)只接受名称以 `mini_agent_harness_test` 开头且不带连接参数的专用测试库。

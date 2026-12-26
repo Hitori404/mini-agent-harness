@@ -1,0 +1,174 @@
+package com.xq.miniagent.tool;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+
+/**
+ * 管理一次请求的工作区。文件工具只能读写当前会话的文本，技能由各会话共享并只读加载。
+ */
+final class Workspace {
+
+    private static final int fileLimit = 64 * 1024;
+    private static final int skillLimit = 16 * 1024;
+    private final Path workspaceRoot;
+    private final Path sessionDirectory;
+
+    /**
+     * 确定本次请求的工作区和会话目录。
+     *
+     * @param workspaceRoot 配置的工作区根目录
+     * @param sessionKey 任务资源提供者生成的会话目录名
+     */
+    Workspace(Path workspaceRoot, String sessionKey) {
+        if (sessionKey == null || !sessionKey.matches("[A-Za-z0-9_-]+")) {
+            throw new IllegalArgumentException("会话目录名无效");
+        }
+        this.workspaceRoot = workspaceRoot.toAbsolutePath().normalize();
+        this.sessionDirectory = this.workspaceRoot.resolve("sessions").resolve(sessionKey);
+    }
+
+    /**
+     * 按名称读取技能说明。
+     *
+     * @param skill 技能目录名，留空表示不使用技能
+     * @return SKILL.md 原文，未指定技能时返回空字符串
+     */
+    String ReadSkill(String skill) {
+        if (skill == null || skill.isBlank()) {
+            return "";
+        }
+        if (!skill.matches("[\\p{L}\\p{N}_-]{1,64}")) {
+            throw new IllegalArgumentException("技能名限 1 至 64 个字母、数字、下划线或连字符");
+        }
+        Path skillFile = workspaceRoot.resolve("skills").resolve(skill).resolve("SKILL.md");
+        try {
+            return ReadText(skillFile, skillLimit);
+        } catch (ToolFailure exception) {
+            throw new IllegalArgumentException(exception.getMessage(), exception);
+        } catch (IOException exception) {
+            throw new IllegalArgumentException("请检查技能目录中的 SKILL.md 是否存在且使用 UTF-8 编码");
+        }
+    }
+
+    /**
+     * 读取当前会话的文本文件。
+     *
+     * @param path 会话目录下的相对路径
+     * @return 文件的 UTF-8 文本
+     */
+    String ReadFile(String path) {
+        try {
+            return ReadText(SessionFile(path), fileLimit);
+        } catch (NoSuchFileException exception) {
+            throw new ToolFailure("会话文件不存在");
+        } catch (IOException exception) {
+            throw new ToolFailure("读取失败，请检查文件权限和 UTF-8 编码");
+        }
+    }
+
+    /**
+     * 先写同目录临时文件，再一次性替换目标，避免读到只写了一部分的内容。
+     *
+     * @param path 会话目录下的相对路径
+     * @param content 要保存的文本，可为空字符串
+     * @return 写入成功的提示
+     */
+    String WriteFile(String path, String content) {
+        Path file = SessionFile(path);
+        if (content.getBytes(StandardCharsets.UTF_8).length > fileLimit) {
+            throw new ToolFailure("写入内容超过 64 KiB");
+        }
+        try {
+            CheckPath(file, true);
+            Path temporary = Files.createTempFile(file.getParent(), ".write-", ".tmp");
+            try {
+                Files.writeString(temporary, content, StandardCharsets.UTF_8, LinkOption.NOFOLLOW_LINKS);
+                Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(temporary);
+            }
+            return "已写入 " + path;
+        } catch (IOException exception) {
+            throw new ToolFailure("写入会话文件失败，请检查目录权限和文件名");
+        }
+    }
+
+    /**
+     * 将工具传入的路径限制在会话目录内，同时支持两种路径分隔符。
+     *
+     * @param path 模型指定的相对路径
+     * @return 当前会话下的文件路径
+     */
+    private Path SessionFile(String path) {
+        String relativePath = path.replace('\\', '/');
+        if (relativePath.isBlank() || relativePath.startsWith("/") || relativePath.contains(":")) {
+            throw new ToolFailure("文件名必须是会话目录下的相对路径");
+        }
+        // 逐段排除上级目录、空名称和 Windows 保留名称。
+        for (String part : relativePath.split("/", -1)) {
+            if (part.isBlank() || part.endsWith(".") || part.endsWith(" ")) {
+                throw new ToolFailure("文件路径中不能包含空名称、上级目录或末尾的点和空格");
+            }
+            if (part.matches("(?i)(con|aux|prn|nul|com[1-9]|lpt[1-9])(\\..*)?")) {
+                throw new ToolFailure("文件名不能使用系统保留名称");
+            }
+        }
+        try {
+            return sessionDirectory.resolve(relativePath);
+        } catch (InvalidPathException exception) {
+            throw new ToolFailure("文件路径含有非法字符");
+        }
+    }
+
+    /**
+     * 检查每级目录及目标文件，拒绝通过链接跳转到工作区外。
+     *
+     * @param file 已确定所属目录的文件路径
+     * @param createDirectories 是否为写操作创建缺失目录
+     */
+    private void CheckPath(Path file, boolean createDirectories) throws IOException {
+        Path current = workspaceRoot;
+        // 从工作区根目录开始检查，每次只在已经检查过的目录里进入下一级。
+        for (int index = workspaceRoot.getNameCount(); index < file.getNameCount(); index++) {
+            if (createDirectories && Files.notExists(current, LinkOption.NOFOLLOW_LINKS)) {
+                Files.createDirectories(current);
+            }
+            if (Files.notExists(current, LinkOption.NOFOLLOW_LINKS)) {
+                throw new NoSuchFileException("目录不存在");
+            }
+            if (!Files.isDirectory(current, LinkOption.NOFOLLOW_LINKS) || !current.toRealPath().equals(current)) {
+                throw new ToolFailure("工作区路径必须经过普通目录，禁止使用链接");
+            }
+            current = current.resolve(file.getName(index));
+        }
+        if (Files.exists(file, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+            throw new ToolFailure("工作区只允许访问普通文件");
+        }
+    }
+
+    /**
+     * 限量读取文件并校验 UTF-8 编码。
+     *
+     * @param file 会话文件或技能文件的路径
+     * @param byteLimit 允许读取的最大字节数
+     * @return 完整文本
+     */
+    private String ReadText(Path file, int byteLimit) throws IOException {
+        CheckPath(file, false);
+        try (InputStream input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+            byte[] bytes = input.readNBytes(byteLimit + 1);
+            if (bytes.length > byteLimit) {
+                throw new ToolFailure("文件超过 " + (byteLimit / 1024) + " KiB");
+            }
+            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+        }
+    }
+}
