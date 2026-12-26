@@ -12,7 +12,8 @@ import java.util.UUID;
 @Repository
 public class TaskRepository {
     private static final String selectTask = """
-            SELECT task_id, session_id, sequence_no, status, phase, request_json, result_json, error_message, failure_kind
+            SELECT task_id, session_id, sequence_no, status, phase, request_json, result_json, error_message, failure_kind,
+                   unconfirmed_cost, retry_count, next_retry_at
             FROM agent_task
             """;
     private final JdbcClient jdbc;

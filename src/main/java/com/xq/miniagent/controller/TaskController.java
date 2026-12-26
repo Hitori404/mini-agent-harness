@@ -92,6 +92,10 @@ public class TaskController {
         }
         view.put("taskId", task.taskId()).put("sessionId", task.sessionId()).put("traceId", traceId)
                 .put("sequenceNo", task.sequenceNo()).put("status", task.status()).put("phase", task.phase());
+        view.put("unconfirmedCost", task.unconfirmedCost()).put("retryCount", task.retryCount());
+        if ("PENDING".equals(task.status()) && task.retryCount() > 0) {
+            view.put("nextRetryAt", task.nextRetryAt().toString());
+        }
         if (task.errorMessage() != null) {
             view.put("error", task.errorMessage());
         }

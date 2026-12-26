@@ -24,13 +24,15 @@ public class TaskScheduler {
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
     private final TaskRepository tasks;
     private final StepJournal journal;
+    private final TaskRetry retry;
     private final TaskCompletionService completion;
     private final ReActAgent agent;
     private final ObjectMapper mapper;
 
     /** 绑定队列 tasks、最终提交服务 completion、执行器 agent 和请求解码器 mapper。 */
     public TaskScheduler(TaskRepository tasks, TaskCompletionService completion, ReActAgent agent,
-                         ObjectMapper mapper, StepJournal journal) {
+                         ObjectMapper mapper, StepJournal journal, TaskRetry retry) {
+        this.retry = retry;
         this.journal = journal;
         this.tasks = tasks;
         this.completion = completion;
@@ -74,6 +76,9 @@ public class TaskScheduler {
                 try {
                     AgentRequest request = mapper.readValue(task.requestJson(), AgentRequest.class);
                     state = agent.Resume(request, taskId, new TaskCheckpoints(taskId, journal));
+                } catch (com.xq.miniagent.model.TemporaryModelFailure failure) {
+                    retry.Retry(task, failure.UnconfirmedCost());
+                    return;
                 } catch (IllegalArgumentException exception) {
                     tasks.Fail(task, "INVALID", "任务参数或技能无效。");
                     return;

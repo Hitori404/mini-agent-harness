@@ -152,6 +152,10 @@ public class OpenAiChatModel implements ChatModel {
                     .build();
             HttpResponse<String> response = httpClient.send(request,
                     HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            int status = response.statusCode();
+            if (status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504) {
+                throw new TemporaryModelFailure("模型服务暂时不可用，HTTP " + status, status != 429);
+            }
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 throw new IllegalStateException("模型服务请求失败，HTTP 状态码为 " + response.statusCode() + "。");
             }
@@ -162,12 +166,12 @@ public class OpenAiChatModel implements ChatModel {
         } catch (IllegalArgumentException exception) {
             throw new IllegalStateException("模型服务地址或密钥格式错误。");
         } catch (HttpTimeoutException exception) {
-            throw new IllegalStateException("模型服务请求超时。");
+            throw new TemporaryModelFailure("模型服务请求超时。", true);
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("模型服务请求被中断。");
         } catch (IOException exception) {
-            throw new IllegalStateException("无法连接模型服务，请检查地址和网络。");
+            throw new TemporaryModelFailure("模型连接异常。", true);
         }
     }
 

@@ -21,7 +21,7 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
                        int round, int step, boolean started, int attempt, String operationId, ContextSnapshot context,
                        List<ChatMessage> input, List<ToolDefinition> definitions, ModelReply reply,
                        int nextTool, ToolResult toolResult, List<String> steps,
-                       long inputTokens, long outputTokens, boolean estimated) {
+                       long inputTokens, long outputTokens, boolean estimated, boolean unconfirmedCost) {
 
     /** 准备资源之后可暂停的三个位置。 */
     public enum Phase { CALL_MODEL, EXECUTE_TOOL, FINISH }
@@ -37,7 +37,7 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
     static RunState Initial(AgentRequest request, String taskId, AgentOptions options,
                             ContextSnapshot context, List<ToolDefinition> definitions) {
         return new RunState(taskId, request, options, Phase.CALL_MODEL, 1, 1, false, 0, null, context,
-                List.of(), definitions, null, 0, null, List.of(), 0, 0, false);
+                List.of(), definitions, null, 0, null, List.of(), 0, 0, false, false);
     }
 
     /** 返回本轮可见定义。最后一轮只接受文本。 */
@@ -54,16 +54,13 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
     RunState Begin(ContextSnapshot snapshot, List<ChatMessage> messages) {
         String operation = phase == Phase.EXECUTE_TOOL ? taskId + "-" + step : null;
         return new RunState(taskId, request, options, phase, round, step, true, attempt + 1, operation, snapshot,
-                messages, definitions, reply, nextTool, null, steps, inputTokens, outputTokens, estimated);
+                messages, definitions, reply, nextTool, null, steps, inputTokens, outputTokens, estimated, unconfirmedCost);
     }
 
     /** 将模型回复 response 加入本次对话 conversation，决定执行工具或等待提交问答。 */
     RunState AfterModel(ModelReply response, ConversationContext conversation) {
         Phase next = Phase.FINISH;
         if (!response.message().toolCalls().isEmpty()) {
-            if (round == 8) {
-                throw new IllegalStateException("已达到 8 轮模型调用上限，模型仍要求使用工具。");
-            }
             next = Phase.EXECUTE_TOOL;
         }
         conversation.AddAssistant(response.message());
@@ -72,7 +69,7 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
         try {
             return new RunState(taskId, request, options, next, round, step + 1, false, 0, null, conversation.Snapshot(),
                     List.of(), definitions, response, 0, null, history, Math.addExact(inputTokens, response.inputTokens()),
-                    Math.addExact(outputTokens, response.outputTokens()), estimated || response.estimated());
+                    Math.addExact(outputTokens, response.outputTokens()), estimated || response.estimated(), unconfirmedCost);
         } catch (ArithmeticException exception) {
             throw new IllegalStateException("模型累计用量超出支持的范围。", exception);
         }
@@ -90,7 +87,7 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
         history.add("工具 " + name + (result.success() ? " 成功" : " 失败"));
         return new RunState(taskId, request, options, last ? Phase.CALL_MODEL : Phase.EXECUTE_TOOL,
                 last ? round + 1 : round, step + 1, false, 0, null, conversation.Snapshot(), List.of(), definitions,
-                reply, nextTool + 1, result, history, inputTokens, outputTokens, estimated);
+                reply, nextTool + 1, result, history, inputTokens, outputTokens, estimated, unconfirmedCost);
     }
 
     /** 生成最终回答和用量。 */
@@ -107,5 +104,11 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
         AgentResult result = Result();
         return new CompletedTurn(taskId, request.message(), result.reply(), steps, inputTokens,
                 outputTokens, estimated, result.cost());
+    }
+
+    /** 沿用原调用位置与用量，对可能已计费的模型尝试保留不确定标记。 */
+    public RunState WithUnconfirmedCost() {
+        return new RunState(taskId, request, options, phase, round, step, started, attempt, operationId, context,
+                input, definitions, reply, nextTool, toolResult, steps, inputTokens, outputTokens, estimated, true);
     }
 }

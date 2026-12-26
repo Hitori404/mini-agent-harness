@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS agent_task (
     started BOOLEAN NOT NULL DEFAULT FALSE,
     checkpoint_json JSON,
     result_json JSON,
+    unconfirmed_cost BOOLEAN NOT NULL DEFAULT FALSE,
     retry_count INT NOT NULL DEFAULT 0,
     next_retry_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     turn_id BIGINT UNIQUE,

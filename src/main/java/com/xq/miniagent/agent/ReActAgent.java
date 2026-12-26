@@ -86,6 +86,9 @@ public final class ReActAgent implements Agent {
     private RunState Execute(RunState state, ToolRegistry tools, CheckpointStore checkpoints) {
         // 每次循环只执行一个外部调用，保存成功后才能推进。
         while (state.phase() != RunState.Phase.FINISH) {
+            if (state.round() == 8 && state.phase() == RunState.Phase.EXECUTE_TOOL) {
+                throw new IllegalStateException("已达到 8 轮模型调用上限，模型仍要求使用工具。");
+            }
             ConversationContext conversation = new ConversationContext(state.context());
             List<ChatMessage> messages = state.input();
             if (state.phase() == RunState.Phase.CALL_MODEL && !state.started()) {

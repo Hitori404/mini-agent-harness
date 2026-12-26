@@ -48,6 +48,9 @@ class AgentHttpTest implements HttpHandler {
     private volatile String pauseMessage;
     private boolean scheduling = true;
     private volatile String pendingCalls;
+    private final java.util.List<JsonNode> inputs = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final java.util.Queue<Integer> failures = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private volatile int toolRounds;
     private volatile String followingReply;
     private volatile String remoteName;
     private volatile int released;
@@ -68,7 +71,7 @@ class AgentHttpTest implements HttpHandler {
     private void StartApplication() {
         String base = "http://127.0.0.1:" + upstream.getAddress().getPort();
         application = SpringApplication.run(MiniAgentHarnessApplication.class,
-                "--agent.wait-ms=900", "--agent.scheduling=" + scheduling, "--agent.scan-ms=50",
+                "--agent.retry-delay-ms=200", "--agent.wait-ms=900", "--agent.scheduling=" + scheduling, "--agent.scan-ms=50",
                 "--server.port=0", "--agent.api-key=caller", "--agent.admin-key=manager", "--spring.datasource.url=" + System.getenv("AGENT_TEST_DB_URL"),
                 "--agent.workspace=" + workspace, "--agent.model.url=" + base + "/chat",
                 "--agent.model.name=local", "--agent.model.api-key=local", "--agent.mcp-url=" + base + "/mcp");
@@ -540,6 +543,21 @@ class AgentHttpTest implements HttpHandler {
                     Thread.currentThread().interrupt();
                 }
             }
+            inputs.add(request);
+            if (toolRounds > 0) {
+                toolRounds--;
+                Send(exchange, """
+                        {"choices":[{"message":{"role":"assistant","tool_calls":[
+                        {"id":"a","type":"function","function":{"name":"read_file","arguments":"{}"}}
+                        ]}}],"usage":{"prompt_tokens":10,"completion_tokens":3}}
+                        """);
+                return;
+            }
+            Integer failure = failures.poll();
+            if (failure != null) {
+                exchange.sendResponseHeaders(failure, -1);
+                return;
+            }
             String reply = pendingCalls;
             pendingCalls = followingReply;
             followingReply = null;
@@ -593,5 +611,68 @@ class AgentHttpTest implements HttpHandler {
         exchange.getResponseHeaders().set("Content-Type", "application/json");
         exchange.sendResponseHeaders(200, bytes.length);
         exchange.getResponseBody().write(bytes);
+    }
+
+    /** 读取 task 的公开步骤。 */
+    private JsonNode Steps(JsonNode task) throws Exception {
+        return Api("tasks/" + task.get("taskId").stringValue() + "/steps", "caller", null, null, 200).get("steps");
+    }
+
+    /** 第八轮连续两次超时，重试保持原始输入、计费标记、轮次和队首。 */
+    @Test
+    void RetriesTheLastRoundWithoutToolsOrDoubleBilling() throws Exception {
+        toolRounds = 7;
+        failures.add(408);
+        failures.add(408);
+        pendingCalls = """
+                {"choices":[{"message":{"role":"assistant","content":"完成"}}],
+                 "usage":{"prompt_tokens":14,"completion_tokens":4}}
+                """;
+        JsonNode task = Api("tasks", "caller", "last", Body(sessionId, "重试"), 202);
+        JsonNode result = Await(task, "SUCCEEDED");
+        assertEquals(84, result.get("inputTokens").longValue());
+        assertEquals(25, result.get("outputTokens").longValue());
+        assertFalse(result.get("estimated").booleanValue());
+        assertTrue(result.get("unconfirmedCost").booleanValue());
+        assertEquals(10, inputs.size());
+        assertFalse(inputs.get(7).has("tools"));
+        assertEquals(inputs.get(7), inputs.get(8));
+        assertEquals(inputs.get(8), inputs.get(9));
+        JsonNode steps = Steps(task);
+        assertEquals(17, steps.size());
+        // 前两次请求没有已知用量，第三次才收到本轮回答。
+        for (int i = 0; i < 3; i++) {
+            JsonNode step = steps.get(14 + i);
+            assertEquals(8, step.get("roundNo").intValue());
+            assertEquals(15, step.get("stepNo").intValue());
+            assertEquals(i + 1, step.get("attemptNo").intValue());
+            assertEquals(i < 2, step.get("inputTokens").isNull());
+            assertEquals(i < 2, step.get("unconfirmedCost").booleanValue());
+        }
+    }
+
+    /** 暂时错误用满限额后放行，认证错误只执行一次。已开始过的重试不能取消。 */
+    @Test
+    void ExhaustsTransientFailuresButNeverRetriesAuthentication() throws Exception {
+        failures.addAll(java.util.List.of(429, 503, 502, 500, 401));
+        JsonNode task = Api("tasks", "caller", "one", Body(sessionId, "暂时失败"), 202);
+        JsonNode next = Api("tasks", "caller", "two", Body(sessionId, "永久失败"), 202);
+        String path = "tasks/" + task.get("taskId").stringValue();
+        long deadline = System.nanoTime() + 5_000_000_000L;
+        // 等到首次失败已提交且尚未开始重试。
+        while (System.nanoTime() < deadline) {
+            JsonNode current = Api(path, "caller", null, null, 200);
+            if (current.has("nextRetryAt")) {
+                break;
+            }
+            Thread.sleep(15);
+        }
+        assertTrue(Await(task, "PENDING").has("nextRetryAt"));
+        Api(path + "/cancel", "caller", null, "{}", 409);
+        Await(next, "PENDING");
+        Await(task, "FAILED");
+        Await(next, "FAILED");
+        assertEquals(4, Steps(task).size());
+        assertEquals(1, Steps(next).size());
     }
 }
