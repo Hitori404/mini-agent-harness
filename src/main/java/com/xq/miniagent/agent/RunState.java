@@ -121,4 +121,11 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
     public ToolExecutionContext ExecutionContext() {
         return new ToolExecutionContext(taskId, round, Call().id(), operationId, attempt);
     }
+
+    /** 人工确认旧操作未执行后，保留操作和尝试编号，从原位置重新登记。 */
+    public RunState ApprovedRetry() {
+        return new RunState(taskId, request, options, phase, round, step, false, attempt, operationId, context,
+                input, definitions, identities, reply, nextTool, toolResult, steps, inputTokens, outputTokens,
+                estimated, unconfirmedCost);
+    }
 }

@@ -47,7 +47,7 @@ public class StepJournal {
     public List<StepView> Steps(String taskId) {
         return jdbc.sql("""
                 SELECT step_no, attempt_no, round_no, step_type, operation_id, call_id, status,
-                       input_tokens, output_tokens, estimated, unconfirmed_cost, started_at, finished_at
+                       input_tokens, output_tokens, estimated, unconfirmed_cost, started_at, finished_at, decision, resolved_at
                 FROM agent_task_step WHERE task_id=? ORDER BY step_no, attempt_no
                 """).param(taskId).query(StepView.class).list();
     }

@@ -869,4 +869,106 @@ class AgentHttpTest implements HttpHandler {
         assertEquals(1, writes.get());
         assertEquals(1, requests.get());
     }
+
+    /** 只有管理员能补录已完成的操作结果，模型收到原编号和正文。 */
+    @Test
+    void ResolvesAnUnknownWriteWithoutReplayingIt() throws Exception {
+        JsonNode task = LoseWrite();
+        String path = "tasks/" + task.get("taskId").stringValue() + "/resolve";
+        String confirmation = """
+                {"decision":"CONFIRM","reason":"远端确认已完成","result":"已核对"}
+                """;
+        Api(path, "caller", null, confirmation, 401);
+        Api(path, null, null, confirmation, 401);
+        Api(path, "invalid", null, confirmation, 401);
+        Api("tasks/missing/resolve", "manager", null, confirmation, 404);
+        Await(task, "UNKNOWN");
+        Restart();
+        Await(task, "UNKNOWN");
+        assertEquals("PENDING", Api(path, "manager", null, confirmation, 200).get("status").stringValue());
+        Await(task, "SUCCEEDED");
+        Api(path, "manager", null, confirmation, 409);
+        assertEquals(1, writes.get());
+        JsonNode messages = lastInput.get("messages");
+        assertEquals("已核对", messages.get(3).get("content").stringValue());
+        assertEquals("x", messages.get(3).get("tool_call_id").stringValue());
+        JsonNode attempt = Steps(task).get(1);
+        assertEquals("CONFIRM", attempt.get("decision").stringValue());
+        assertTrue(attempt.hasNonNull("resolvedAt"));
+    }
+
+    /** 管理员核实未执行且已停止后才可复用原操作编号重试。 */
+    @Test
+    void AllowsOnlyConfirmedSafeRetry() throws Exception {
+        JsonNode task = LoseWrite();
+        String path = "tasks/" + task.get("taskId").stringValue() + "/resolve";
+        String retry = """
+                {"decision":"RETRY","reason":"已核对原执行","notExecuted":true,"executionStopped":true,"safeToRetry":true}
+                """;
+        Api(path, "manager", null, retry.replace("true", "false"), 400);
+        Await(task, "UNKNOWN");
+        loseRemoteReply = false;
+        Api(path, "manager", null, retry, 200);
+        Await(task, "SUCCEEDED");
+        JsonNode steps = Steps(task);
+        assertEquals("RETRY", steps.get(1).get("decision").stringValue());
+        assertEquals(steps.get(1).get("operationId"), steps.get(2).get("operationId"));
+        assertEquals(2, steps.get(2).get("attemptNo").intValue());
+        assertEquals(2, writes.get());
+    }
+
+    /** 针对指定 path 并发提交管理员的核实结论 body。 */
+    private java.util.concurrent.CompletableFuture<HttpResponse<String>> Decide(String path, String body) {
+        HttpRequest request = HttpRequest.newBuilder(endpoint.resolve("/agent/" + path))
+                .header("Content-Type", "application/json").header("X-API-Key", "manager")
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+        return client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    /** 两人同时给出相反结论，仅一次生效。 */
+    @Test
+    void CommitsOneResolution() throws Exception {
+        JsonNode task = LoseWrite();
+        String path = "tasks/" + task.get("taskId").stringValue() + "/resolve";
+        var confirm = Decide(path, """
+                {"decision":"CONFIRM","reason":"已核对","result":"完成"}
+                """);
+        var terminate = Decide(path, """
+                {"decision":"TERMINATE","reason":"停止"}
+                """);
+        boolean confirmed = confirm.get().statusCode() == 200;
+        assertEquals(confirmed ? 409 : 200, terminate.get().statusCode());
+        assertEquals(confirmed ? 200 : 409, confirm.get().statusCode());
+        Await(task, confirmed ? "SUCCEEDED" : "FAILED");
+        assertEquals(confirmed ? "CONFIRM" : "TERMINATE", Steps(task).get(1).get("decision").stringValue());
+        assertEquals(1, writes.get());
+    }
+
+    /** 核实事务中推进队首失败时恢复原步骤，解除故障后终止并放行。 */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "AGENT_TEST_FAULTS", matches = "true")
+    void RollsBackDecisionAndReleasesTerminatedHead() throws Exception {
+        JsonNode task = LoseWrite();
+        JsonNode next = Api("tasks", "caller", "next", Body(sessionId, "继续"), 202);
+        String path = "tasks/" + task.get("taskId").stringValue() + "/resolve";
+        String terminate = """
+                {"decision":"TERMINATE","reason":"主动终止"}
+                """;
+        var jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+        String trigger = "resolve_" + sessionId.replace("-", "");
+        jdbc.execute("CREATE TRIGGER " + trigger + " BEFORE UPDATE ON agent_session_queue FOR EACH ROW "
+                + "BEGIN IF OLD.session_id='" + sessionId + "' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test'; END IF; END");
+        try {
+            Api(path, "manager", null, terminate, 500);
+            Await(task, "UNKNOWN");
+            Await(next, "PENDING");
+            assertTrue(Steps(task).get(1).get("decision").isNull());
+        } finally {
+            jdbc.execute("DROP TRIGGER " + trigger);
+        }
+        Api(path, "manager", null, terminate, 200);
+        Await(task, "FAILED");
+        Await(next, "SUCCEEDED");
+        assertEquals(1, writes.get());
+    }
 }

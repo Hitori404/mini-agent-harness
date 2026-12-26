@@ -72,6 +72,9 @@ CREATE TABLE IF NOT EXISTS agent_task_step (
     unconfirmed_cost BOOLEAN NOT NULL DEFAULT FALSE,
     started_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     finished_at DATETIME(6),
+    decision VARCHAR(16),
+    resolution_reason TEXT,
+    resolved_at DATETIME(6),
     UNIQUE KEY step_attempt (task_id, step_no, attempt_no),
     FOREIGN KEY (task_id) REFERENCES agent_task(task_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

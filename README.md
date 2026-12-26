@@ -75,8 +75,28 @@ Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/age
 - `POST /agent/tasks` 接收相同正文，必须提供 `Idempotency-Key`。首次受理返回 202。两种入口在同一会话内共享幂等键，重复提交已结束的任务返回 200，改变消息或技能返回 409。键限 1 至 128 个可见 ASCII 字符。
 - 同步等待到期或进入 UNKNOWN 返回 202。用 `GET /agent/tasks/{taskId}` 查看状态。每次请求分配独立的 `traceId`，任务编号和会话内序号保持不变。
 - `AGENT_WAIT_MS` 默认 120000 毫秒，`AGENT_SCAN_MS` 默认 1000 毫秒。等待结束不影响后台任务。
-
 - `GET /agent/sessions/{sessionId}/tasks?after=0&limit=20` 按受理序号升序返回 `tasks`。下一页把 after 换成末项的 sequenceNo，limit 范围 1 至 100。
+- `GET /agent/tasks/{taskId}/steps` 按步骤和尝试顺序返回记录。没有收到回复时 Token 数为空，`unconfirmedCost` 表示可能额外计费，`estimated` 表示已收到回复但用量由本地估算。
+- `POST /agent/tasks/{taskId}/cancel` 只能取消从未开始过的 PENDING 任务。等待重试时取消会返回 409。
+- `AGENT_MAX_RETRIES` 默认 3，`AGENT_RETRY_DELAY_MS` 默认 2000。首次请求后依次等待 2、4、8 秒。每次外部调用前后保存检查点，`AGENT_CHECKPOINT_BYTES` 默认 4194304 字节，超出限制停止调用。
+
+### 核实结果不明的操作
+
+当写文件或远端调用失去响应时，任务可能停在 `UNKNOWN`。同会话后续任务等待，重启也不会自动重放。管理员查证后用管理密钥作为 `X-API-Key`，向 `POST /agent/tasks/{taskId}/resolve` 发送下面三种 JSON 之一。
+
+```json
+{"decision":"CONFIRM","reason":"已在远端核对","result":"远端已写入"}
+```
+
+```json
+{"decision":"RETRY","reason":"已经核实原操作未执行","notExecuted":true,"executionStopped":true,"safeToRetry":true}
+```
+
+```json
+{"decision":"TERMINATE","reason":"不再继续本任务"}
+```
+
+补录后模型会收到原调用编号对应的结果。批准重试会沿用原操作编号。终止释放队首，已经发生的写入不会撤销。步骤记录保留处理决定、时间和原因。请求正文、工具参数、技能、记忆等保存在数据库中，应限制访问和备份权限。
 
 ## 验证
 
