@@ -47,6 +47,7 @@ class AgentHttpTest implements HttpHandler {
     private final java.util.concurrent.atomic.AtomicInteger requests = new java.util.concurrent.atomic.AtomicInteger();
     private volatile String pauseMessage;
     private boolean scheduling = true;
+    private String mcpPath = "/mcp";
     private volatile String pendingCalls;
     private final java.util.List<JsonNode> inputs = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final java.util.Queue<Integer> failures = new java.util.concurrent.ConcurrentLinkedQueue<>();
@@ -80,7 +81,7 @@ class AgentHttpTest implements HttpHandler {
                 "--agent.retry-delay-ms=200", "--agent.wait-ms=900", "--agent.scheduling=" + scheduling, "--agent.scan-ms=50",
                 "--server.port=0", "--agent.api-key=caller", "--agent.admin-key=manager", "--spring.datasource.url=" + System.getenv("AGENT_TEST_DB_URL"),
                 "--agent.workspace=" + workspace, "--agent.model.url=" + base + "/chat",
-                "--agent.model.name=local", "--agent.model.api-key=local", "--agent.mcp-url=" + base + "/mcp");
+                "--agent.model.name=local", "--agent.model.api-key=local", "--agent.mcp-url=" + base + mcpPath);
         int port = ((WebServerApplicationContext) application).getWebServer().getPort();
         endpoint = URI.create("http://127.0.0.1:" + port + "/agent/run");
     }
@@ -346,6 +347,7 @@ class AgentHttpTest implements HttpHandler {
             Await(task, "RUNNING");
             application.close();
         } finally {
+            scheduling = false;
             StartApplication();
             jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
             jdbc.execute("DROP TRIGGER " + trigger);
@@ -356,6 +358,13 @@ class AgentHttpTest implements HttpHandler {
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM agent_session WHERE session_id=?", Integer.class, sessionId));
         assertEquals(task.get("taskId").stringValue(), jdbc.queryForObject(
                 "SELECT head_task_id FROM agent_session_queue WHERE session_id=?", String.class, sessionId));
+        Restart();
+        Await(task, "SUCCEEDED");
+        Restart();
+        Await(task, "SUCCEEDED");
+        assertEquals(1, requests.get());
+        jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM agent_turn WHERE session_id=?", Integer.class, sessionId));
     }
 
     /** 明确失败的任务保留失败记录并放行后续任务，同键重提不再请求模型。 */
@@ -497,11 +506,13 @@ class AgentHttpTest implements HttpHandler {
         // 第一个任务在登记前停止，第二个任务在取得结果后回滚。
         for (String action : java.util.List.of("INSERT", "UPDATE")) {
             String id = sessionId + action;
+            int previous = requests.get();
+            JsonNode task;
             jdbc.execute("CREATE TRIGGER " + trigger + " BEFORE " + action + " ON agent_task_step FOR EACH ROW "
                     + "BEGIN IF (SELECT session_id FROM agent_task WHERE task_id=NEW.task_id)='" + id + "' "
                     + "THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test'; END IF; END");
             try {
-                JsonNode task = Api("tasks", "caller", "test", Body(id, "停止"), 202);
+                task = Api("tasks", "caller", "test", Body(id, "停止"), 202);
                 Await(task, "RUNNING");
                 application.close();
                 scheduling = false;
@@ -510,17 +521,16 @@ class AgentHttpTest implements HttpHandler {
                 JsonNode attempts = Api("tasks/" + task.get("taskId").stringValue() + "/steps", "caller", null, null, 200);
                 int expected = action.equals("INSERT") ? 0 : 1;
                 assertEquals(expected, attempts.path("steps").size());
-                assertEquals(expected, requests.get());
+                assertEquals(previous + expected, requests.get());
                 assertEquals(expected == 0 ? "PREPARE" : "CALL_MODEL", Await(task, "RUNNING").get("phase").stringValue());
             } finally {
                 jdbc.execute("DROP TRIGGER " + trigger);
             }
-            if (action.equals("INSERT")) {
-                application.close();
-                scheduling = true;
-                StartApplication();
-                jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
-            }
+            Restart();
+            JsonNode result = Await(task, "SUCCEEDED");
+            assertEquals(action.equals("UPDATE"), result.get("unconfirmedCost").booleanValue());
+            assertEquals(action.equals("INSERT") ? 1 : 2, Steps(task).size());
+            jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
         }
     }
 
@@ -763,5 +773,100 @@ class AgentHttpTest implements HttpHandler {
         changeSchema = true;
         Await(Reconnect(), "FAILED");
         assertEquals(0, writes.get());
+    }
+
+    /** 开启调度，沿用本次的数据库和工作区重新启动应用。 */
+    private void Restart() {
+        application.close();
+        scheduling = true;
+        StartApplication();
+    }
+
+    /** 使用 action 和 step 指定触发故障的步骤及其写入时机，停机后保留已提交的现场。 */
+    private JsonNode InterruptTools(String action, int step) throws Exception {
+        var jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+        Path skill = Files.createDirectories(workspace.resolve("skills/review")).resolve("SKILL.md");
+        Files.writeString(skill, "原始技能");
+        String trigger = "stop_" + sessionId.replace("-", "");
+        jdbc.execute("CREATE TRIGGER " + trigger + " BEFORE " + action + " ON agent_task_step FOR EACH ROW "
+                + "BEGIN IF NEW.step_no=" + step + " AND (SELECT session_id FROM agent_task WHERE task_id=NEW.task_id)='"
+                + sessionId + "' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test'; END IF; END");
+        collidingNames = true;
+        pendingCalls = """
+                {"choices":[{"message":{"role":"assistant","tool_calls":[
+                {"id":"a","type":"function","function":{"name":"write_file","arguments":"{\\"path\\":\\"n.txt\\",\\"content\\":\\"笔记\\"}"}},
+                {"id":"b","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":\\"n.txt\\"}"}},
+                {"id":"c","type":"function","function":{"name":"mcp_note_read","arguments":"{}"}}
+                ]}}],"usage":{"prompt_tokens":91,"completion_tokens":9}}
+                """;
+        JsonNode task;
+        try {
+            String body = Body(sessionId, "整理").replace("}", ",\"skill\":\"review\"}");
+            task = Api("tasks", "caller", "multi", body, 202);
+            Await(task, "RUNNING");
+            StopScheduling();
+        } finally {
+            application.getBean(org.springframework.jdbc.core.JdbcTemplate.class).execute("DROP TRIGGER " + trigger);
+        }
+        Files.writeString(skill, "已修改");
+        assertEquals(1, requests.get());
+        return task;
+    }
+
+    /** 写文件、读文件均已完成，第三项登记失败。重启后只发远端请求及最后一轮模型请求。 */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "AGENT_TEST_FAULTS", matches = "true")
+    void ResumesThirdToolAfterRestart() throws Exception {
+        JsonNode task = InterruptTools("INSERT", 4);
+        assertEquals(3, Steps(task).size());
+        assertEquals(0, writes.get());
+        Restart();
+        Await(task, "SUCCEEDED");
+        assertEquals(5, Steps(task).size());
+        assertEquals(1, writes.get());
+        assertEquals("note.read", remoteName);
+        assertEquals(2, requests.get());
+        assertTrue(lastInput.toString().contains("原始技能"));
+        assertFalse(lastInput.toString().contains("已修改"));
+        assertEquals("笔记", lastInput.get("messages").get(4).get("content").stringValue());
+        assertEquals("c", lastInput.get("messages").get(5).get("tool_call_id").stringValue());
+    }
+
+    /** 读文件尝试未提交时允许重试，前一步写文件保持一次。 */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "AGENT_TEST_FAULTS", matches = "true")
+    void RetriesInterruptedReadOnlyTool() throws Exception {
+        JsonNode task = InterruptTools("UPDATE", 3);
+        Restart();
+        Await(task, "SUCCEEDED");
+        JsonNode steps = Steps(task);
+        assertEquals(6, steps.size());
+        assertEquals(steps.get(2).get("operationId"), steps.get(3).get("operationId"));
+        assertEquals(2, steps.get(3).get("attemptNo").intValue());
+        assertEquals(1, writes.get());
+    }
+
+    /** 恢复目标端点不同，拒绝发送原服务的参数。 */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "AGENT_TEST_FAULTS", matches = "true")
+    void RejectsChangedRemoteService() throws Exception {
+        JsonNode task = InterruptTools("INSERT", 4);
+        mcpPath = "/mcp?different";
+        Restart();
+        Await(task, "FAILED");
+        assertEquals(0, writes.get());
+    }
+
+    /** 远端已成功、写回步骤失败，重启不能再执行已发出的写入。 */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "AGENT_TEST_FAULTS", matches = "true")
+    void RecoversLostWriteAsUnknown() throws Exception {
+        JsonNode task = InterruptTools("UPDATE", 4);
+        Restart();
+        Await(task, "UNKNOWN");
+        Restart();
+        Await(task, "UNKNOWN");
+        assertEquals(1, writes.get());
+        assertEquals(1, requests.get());
     }
 }

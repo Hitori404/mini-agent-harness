@@ -19,7 +19,8 @@ import java.util.concurrent.Executors;
 @Component("agentTaskScheduler")
 @EnableScheduling
 @ConditionalOnProperty(name = "agent.scheduling", matchIfMissing = true)
-public class TaskScheduler {
+public class TaskScheduler implements org.springframework.beans.factory.SmartInitializingSingleton {
+    private final TaskRecovery recovery;
     private static final Logger logger = LoggerFactory.getLogger(TaskScheduler.class);
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
     private final TaskRepository tasks;
@@ -31,13 +32,23 @@ public class TaskScheduler {
 
     /** 绑定队列 tasks、最终提交服务 completion、执行器 agent 和请求解码器 mapper。 */
     public TaskScheduler(TaskRepository tasks, TaskCompletionService completion, ReActAgent agent,
-                         ObjectMapper mapper, StepJournal journal, TaskRetry retry) {
+                         ObjectMapper mapper, StepJournal journal, TaskRetry retry, TaskRecovery recovery) {
+        this.recovery = recovery;
         this.retry = retry;
         this.journal = journal;
         this.tasks = tasks;
         this.completion = completion;
         this.agent = agent;
         this.mapper = mapper;
+    }
+
+    /** 在数据库初始化之后、Web 服务和定时任务启动之前完成恢复。 */
+    @Override
+    public void afterSingletonsInstantiated() {
+        // 每项任务独立提交，恢复期间再次退出也不会重复处理已提交的队首。
+        for (String taskId : recovery.InterruptedTasks()) {
+            recovery.Recover(taskId);
+        }
     }
 
     /** 一次扫描只看已到期的队首，重复扫描由数据库条件更新去重。 */
@@ -77,10 +88,10 @@ public class TaskScheduler {
                     AgentRequest request = mapper.readValue(task.requestJson(), AgentRequest.class);
                     state = agent.Resume(request, taskId, new TaskCheckpoints(taskId, journal));
                 } catch (com.xq.miniagent.tool.UnknownToolOutcome failure) {
-                    retry.LostTool(task);
+                    retry.LostTool(task, null);
                     return;
                 } catch (com.xq.miniagent.model.TemporaryModelFailure failure) {
-                    retry.Retry(task, failure.UnconfirmedCost());
+                    retry.Retry(task, failure.UnconfirmedCost(), null);
                     return;
                 } catch (IllegalArgumentException exception) {
                     tasks.Fail(task, "INVALID", "任务参数或技能无效。");

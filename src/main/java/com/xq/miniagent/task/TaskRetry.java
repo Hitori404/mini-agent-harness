@@ -1,6 +1,7 @@
 package com.xq.miniagent.task;
 
 import com.xq.miniagent.agent.RunState;
+import java.time.LocalDateTime;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -28,9 +29,9 @@ public class TaskRetry {
         this.delayMillis = delayMillis;
     }
 
-    /** 关闭 task 当前尝试，保留未确认费用 unconfirmedCost。次数耗尽时才推进队首。 */
+    /** 关闭 task 当前尝试，保留未确认费用 unconfirmedCost。停机时以 interruptedAt 为退避起点。 */
     @Transactional
-    public void Retry(TaskRecord task, boolean unconfirmedCost) {
+    public void Retry(TaskRecord task, boolean unconfirmedCost, LocalDateTime interruptedAt) {
         if (!tasks.IsHead(task.sessionId(), task.taskId())) {
             throw new TaskConflict("任务已离开队首。");
         }
@@ -50,11 +51,11 @@ public class TaskRetry {
         long delayMicros = 1000L * delayMillis * (1L << (state.attempt() - 1));
         count = jdbc.sql("""
                 UPDATE agent_task SET status=?, checkpoint_json=?,unconfirmed_cost=?,
-                    retry_count=retry_count+?, next_retry_at=TIMESTAMPADD(MICROSECOND,?,CURRENT_TIMESTAMP(6)),
+                    retry_count=retry_count+?, next_retry_at=TIMESTAMPADD(MICROSECOND,?,COALESCE(?,CURRENT_TIMESTAMP(6))),
                     error_message=?,failure_kind=?
                 WHERE task_id=? AND status='RUNNING'
                 """).params(exhausted ? "FAILED" : "PENDING", journal.Encode(state), state.unconfirmedCost(),
-                exhausted ? 0 : 1, delayMicros, exhausted ? "已达到重试上限。" : null,
+                exhausted ? 0 : 1, delayMicros, interruptedAt, exhausted ? "已达到重试上限。" : null,
                 exhausted ? "UPSTREAM" : null, task.taskId()).update();
         if (count != 1) {
             throw new TaskConflict("任务已结束。");
@@ -64,9 +65,9 @@ public class TaskRetry {
         }
     }
 
-    /** 对 task 丢失的工具响应按原声明处理，幂等条件变化时保留原调用供核实。 */
+    /** 对 task 丢失的工具响应按原声明处理，中断时间 interruptedAt 用于计算重试期限。 */
     @Transactional
-    public void LostTool(TaskRecord task) {
+    public void LostTool(TaskRecord task, LocalDateTime interruptedAt) {
         if (!tasks.IsHead(task.sessionId(), task.taskId())) {
             throw new TaskConflict("任务已离开队首。");
         }
@@ -76,7 +77,7 @@ public class TaskRetry {
                 SELECT status FROM agent_task_step WHERE task_id=? AND step_no=? AND attempt_no=? FOR UPDATE
                 """).params(task.taskId(), state.step(), state.attempt()).query(String.class).single();
         if ("RUNNING".equals(status) && identity != null && identity.CanRetry()) {
-            Retry(task, false);
+            Retry(task, false, interruptedAt);
             return;
         }
         int changed = jdbc.sql("""
