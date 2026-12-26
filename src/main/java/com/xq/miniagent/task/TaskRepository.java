@@ -133,4 +133,22 @@ public class TaskRepository {
         return jdbc.sql(selectTask + " WHERE session_id=? AND sequence_no>? ORDER BY sequence_no LIMIT ?")
                 .params(session, after, limit).query(TaskRecord.class).list();
     }
+
+    /** 取消尚未启动的 taskId。队首取消时在同一事务中选取下一项。 */
+    @Transactional
+    public TaskRecord Cancel(String taskId) {
+        TaskRecord task = Get(taskId);
+        boolean head = IsHead(task.sessionId(), taskId);
+        int changed = jdbc.sql("""
+                UPDATE agent_task SET status='CANCELLED'
+                WHERE task_id=? AND status='PENDING' AND started=FALSE
+                """).param(taskId).update();
+        if (changed != 1) {
+            throw new TaskConflict("只能取消首次执行前的排队任务。");
+        }
+        if (head) {
+            Advance(task);
+        }
+        return Get(taskId);
+    }
 }

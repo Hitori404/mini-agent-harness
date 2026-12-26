@@ -155,4 +155,12 @@ public class TaskController {
         }
         return page;
     }
+
+    /** 校验 credential，取消尚未执行的 taskId，返回取消结果。 */
+    @PostMapping("/tasks/{taskId}/cancel")
+    public ObjectNode Cancel(@RequestHeader(value = "X-API-Key", defaultValue = "") String credential,
+                             @PathVariable String taskId) {
+        Authorize(credential, apiKey);
+        return View(tasks.Cancel(taskId));
+    }
 }

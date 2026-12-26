@@ -226,6 +226,8 @@ class AgentHttpTest implements HttpHandler {
         assertEquals(2, Api("tasks", "caller", "new", body, 202).path("sequenceNo").longValue());
         assertEquals(1, Api("tasks", "caller", "key", Body(sessionId.toLowerCase(), "学习"), 202)
                 .path("sequenceNo").longValue());
+        CancelPending(sessionId);
+        CancelPending(sessionId.toLowerCase());
     }
 
     /** 在后台提交携带同一 token 的请求 body，返回待检查的 HTTP 响应。 */
@@ -251,6 +253,7 @@ class AgentHttpTest implements HttpHandler {
         assertEquals(first.get("taskId"), second.get("taskId"));
         assertEquals(first.get("sequenceNo"), second.get("sequenceNo"));
         assertNotEquals(first.get("traceId"), second.get("traceId"));
+        CancelPending(sessionId);
     }
 
     /** 只在显式授权的测试库中注入事务故障，触发器限定本次随机会话。 */
@@ -270,6 +273,7 @@ class AgentHttpTest implements HttpHandler {
         }
         JsonNode first = Api("tasks", "caller", "old", Body(sessionId, "重新受理"), 202);
         assertEquals(1, first.path("sequenceNo").longValue());
+        CancelPending(sessionId);
     }
 
     /** 重启时暂不启用调度，便于观察受理状态。 */
@@ -403,6 +407,49 @@ class AgentHttpTest implements HttpHandler {
         assertEquals(third.get("taskId"), tail.get(0).get("taskId"));
         assertEquals("SUCCEEDED", tail.get(0).get("status").stringValue());
         assertTrue(Api(path + "&after=3", "caller", null, null, 200).get("tasks").isEmpty());
+    }
+
+    /** 取消成功后按原键查询终态，启动获胜时拒绝取消。 */
+    @Test
+    void CancelsOnlyBeforeFirstClaim() throws Exception {
+        StopScheduling();
+        String body = Body(sessionId, "撤销");
+        JsonNode first = Api("tasks", "caller", "first", body, 202);
+        JsonNode next = Api("tasks", "caller", "next", body, 202);
+        JsonNode tail = Api("tasks", "caller", "tail", body, 202);
+        String cancel = "tasks/" + first.get("taskId").stringValue() + "/cancel";
+        Api(cancel, null, null, "{}", 401);
+        Api("tasks/absent/cancel", "caller", null, "{}", 404);
+        Api(cancel, "caller", null, "{}", 200);
+        Api(cancel, "caller", null, "{}", 409);
+        assertEquals("CANCELLED", Api("run", "caller", "first", body, 200).get("status").stringValue());
+        Api("tasks/" + tail.get("taskId").stringValue() + "/cancel", "caller", null, "{}", 200);
+        assertEquals(0, requests.get());
+        application.close();
+        scheduling = true;
+        StartApplication();
+        Await(next, "SUCCEEDED");
+        Api("tasks/" + next.get("taskId").stringValue() + "/cancel", "caller", null, "{}", 409);
+        assertEquals(1, requests.get());
+        JsonNode race = Api("tasks", "caller", "race", body, 202);
+        var response = StartRequest("tasks/" + race.get("taskId").stringValue() + "/cancel", "race", "{}").get();
+        if (response.statusCode() == 200) {
+            Await(race, "CANCELLED");
+            assertEquals(1, requests.get());
+        } else {
+            assertEquals(409, response.statusCode());
+            Await(race, "SUCCEEDED");
+            assertEquals(2, requests.get());
+        }
+    }
+
+    /** 取消本测试会话 id 遗留的未启动任务，避免下一次启动时访问错误的模拟服务。 */
+    private void CancelPending(String id) throws Exception {
+        JsonNode page = Api("sessions/" + id + "/tasks", "caller", null, null, 200);
+        // 这些任务在关闭调度期间受理，均尚未启动。
+        for (JsonNode task : page.get("tasks")) {
+            Api("tasks/" + task.get("taskId").stringValue() + "/cancel", "caller", null, "{}", 200);
+        }
     }
 
     /** 按 exchange 的路径模拟模型或 MCP，整个测试不使用远程连接。 */
