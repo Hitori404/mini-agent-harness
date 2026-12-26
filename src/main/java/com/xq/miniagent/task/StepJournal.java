@@ -58,19 +58,24 @@ public class StepJournal {
         if (json.getBytes(StandardCharsets.UTF_8).length > maxBytes) {
             throw new IllegalArgumentException("执行现场超出大小限制。");
         }
-        // 检查配置凭据的 JSON 表示，防止服务把连接凭据作为工具内容回显。
+        CheckContent(json);
+        return json;
+    }
+
+    /** 检查快照或核实说明 text，避免服务回显的连接凭据和认证头进入存储。 */
+    public void CheckContent(String text) {
+        // 同时检查原始正文和序列化后包含转义字符的密钥。
         for (String secret : secrets) {
             if (!secret.isBlank()) {
                 String quoted = mapper.writeValueAsString(secret);
-                if (json.contains(quoted) || (secret.length() >= 8 && json.contains(quoted.substring(1, quoted.length() - 1)))) {
+                if (text.contains(secret) || text.contains(quoted.substring(1, quoted.length() - 1))) {
                     throw new IllegalArgumentException("执行现场含有连接凭据。");
                 }
             }
         }
-        if (json.matches("(?is).*authorization[\\\\\"'\\s]*[:=].*")) {
+        if (text.matches("(?is).*(?:authorization|x-api-key|api-key|mcp-session-id)[\\\\\"'\\s]*[:=].*")) {
             throw new IllegalArgumentException("执行现场含有认证头。");
         }
-        return json;
     }
 
     /** 锁定任务行，将 state 与原步骤核对，原子提交尝试记录和下一位置。 */

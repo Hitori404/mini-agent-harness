@@ -82,17 +82,23 @@ public class OpenAiChatModel implements ChatModel {
         try {
             JsonNode response = objectMapper.readTree(responseJson);
             JsonNode choice = response.path("choices").path(0);
-            ChatMessage message = ReadMessage(choice);
             JsonNode usage = response.path("usage");
             JsonNode promptTokens = usage.path("prompt_tokens");
             JsonNode completionTokens = usage.path("completion_tokens");
             boolean hasInput = HasTokenCount(promptTokens);
             boolean hasOutput = HasTokenCount(completionTokens);
+            ChatMessage message;
+            try {
+                message = ReadMessage(choice);
+            } catch (IllegalStateException exception) {
+                throw new RejectedModelReply(exception.getMessage(), hasInput ? promptTokens.longValue() : null,
+                        hasOutput ? completionTokens.longValue() : null);
+            }
             long inputTokens = hasInput ? promptTokens.longValue() : TokenCounter.Estimate(requestJson);
             long outputTokens = hasOutput ? completionTokens.longValue() : TokenCounter.Estimate(choice.path("message").toString());
             return new ModelReply(message, inputTokens, outputTokens, !hasInput || !hasOutput);
         } catch (JacksonException exception) {
-            throw new IllegalStateException("模型服务返回的内容无法解析为 JSON。");
+            throw new RejectedModelReply("模型服务返回的内容无法解析为 JSON。", null, null);
         }
     }
 
@@ -160,7 +166,7 @@ public class OpenAiChatModel implements ChatModel {
                 throw new IllegalStateException("模型服务请求失败，HTTP 状态码为 " + response.statusCode() + "。");
             }
             if (response.body().isBlank()) {
-                throw new IllegalStateException("模型服务返回了空响应。");
+                throw new RejectedModelReply("模型服务返回了空响应。", null, null);
             }
             return response.body();
         } catch (IllegalArgumentException exception) {

@@ -35,7 +35,7 @@ public class TaskCompletionService {
                 UPDATE agent_task t JOIN agent_turn a ON a.session_id=t.session_id AND a.trace_id=t.submission_trace_id
                 SET t.status='SUCCEEDED', t.turn_id=a.turn_id, t.result_json=?
                 WHERE t.task_id=? AND t.status='RUNNING' AND t.phase='FINISH'
-                """).params(mapper.writeValueAsString(state.Result()), task.taskId())
+                """).params(mapper.writeValueAsString(state.Result(task.submissionTraceId())), task.taskId())
                 .update();
         if (count != 1) {
             throw new TaskConflict("任务已结束。");

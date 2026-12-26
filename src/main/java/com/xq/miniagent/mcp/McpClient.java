@@ -147,7 +147,7 @@ public class McpClient implements AutoCloseable {
     }
 
     /**
-     * 首次连接时协商工具能力。服务明确报告会话过期时，重新初始化一次。
+     * 首次连接时协商工具能力。仅发现工具时允许重新初始化过期会话，工具调用不得自行重发。
      *
      * @param method tools/list 或 tools/call
      * @param params 当前方法的参数
@@ -162,6 +162,9 @@ public class McpClient implements AutoCloseable {
             JsonNode result = Post(method, params);
             if (result != null) {
                 return result;
+            }
+            if ("tools/call".equals(method)) {
+                throw new UnknownToolOutcome();
             }
             initialized = false;
             sessionId = null;
@@ -282,6 +285,10 @@ public class McpClient implements AutoCloseable {
             if (!"2.0".equals(response.path("jsonrpc").stringValue(null))
                     || !request.get("id").equals(response.get("id"))) {
                 throw new ToolFailure("MCP 响应的协议或请求编号不匹配");
+            }
+            if ("tools/call".equals(request.path("method").stringValue(""))
+                    && response.path("error").path("code").intValue(0) == -32602 && !response.has("result")) {
+                return objectMapper.createObjectNode().put("isError", true);
             }
             if (response.has("error") || !response.path("result").isObject()) {
                 throw new ToolFailure("MCP " + request.get("method").stringValue() + " 请求失败或结果格式错误");

@@ -31,6 +31,7 @@ public class ResolutionService {
             throw new TaskConflict("当前任务无需人工核实。");
         }
         resolution.Validate();
+        journal.CheckContent(resolution.reason());
         RunState before = journal.Load(taskId);
         if (!resolution.operationId().equals(before.operationId()) || resolution.attemptNo() != before.attempt()) {
             throw new TaskConflict("待核实的操作或尝试已改变。");
@@ -63,9 +64,9 @@ public class ResolutionService {
                 before.step(), before.attempt()).update();
         boolean terminate = resolution.decision() == Resolution.Decision.TERMINATE;
         if (updated != 1 || jdbc.sql("""
-                UPDATE agent_task SET status=?, phase=?, checkpoint_json=?, next_retry_at=CURRENT_TIMESTAMP(6),
+                UPDATE agent_task SET status=?, phase=?, checkpoint_json=COALESCE(?,checkpoint_json), next_retry_at=CURRENT_TIMESTAMP(6),
                     error_message=?, failure_kind=? WHERE task_id=? AND status='UNKNOWN'
-                """).params(terminate ? "FAILED" : "PENDING", after.phase().name(), journal.Encode(after),
+                """).params(terminate ? "FAILED" : "PENDING", after.phase().name(), terminate ? null : journal.Encode(after),
                 terminate ? "管理员终止了任务。" : null, terminate ? "TERMINATED" : null, taskId).update() != 1) {
             throw new TaskConflict("该操作已核实。");
         }

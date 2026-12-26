@@ -97,7 +97,11 @@ final class Workspace {
                     throw new UnknownToolOutcome();
                 }
             } finally {
-                Files.deleteIfExists(temporary);
+                try {
+                    Files.deleteIfExists(temporary);
+                } catch (IOException cleanup) {
+                    System.getLogger(Workspace.class.getName()).log(System.Logger.Level.WARNING, "临时文件清理失败。");
+                }
             }
             return "已写入 " + path;
         } catch (IOException exception) {

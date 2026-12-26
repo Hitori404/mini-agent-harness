@@ -156,4 +156,28 @@ public class TaskRepository {
         }
         return Get(taskId);
     }
+
+    /** 结束 task 当前不可用的模型回复 failure，保留已知用量、未知费用和原执行位置。 */
+    @Transactional
+    public void RejectModel(TaskRecord task, com.xq.miniagent.model.RejectedModelReply failure) {
+        if (!IsHead(task.sessionId(), task.taskId())) {
+            throw new TaskConflict("任务已离开队首。");
+        }
+        int changed = jdbc.sql("""
+                UPDATE agent_task_step SET input_tokens=?,output_tokens=?,estimated=FALSE,
+                    unconfirmed_cost=?,status='FAILED',finished_at=CURRENT_TIMESTAMP(6)
+                WHERE task_id=? AND step_type='MODEL' AND status='RUNNING'
+                """).params(failure.Input(), failure.Output(), failure.UnconfirmedCost(), task.taskId()).update();
+        if (changed != 1) {
+            throw new TaskConflict("当前模型尝试已结束。");
+        }
+        jdbc.sql("""
+                UPDATE agent_task SET unconfirmed_cost=unconfirmed_cost OR ?,
+                    checkpoint_json=IF(?,JSON_SET(checkpoint_json,'$.unconfirmedCost',CAST('true' AS JSON)),checkpoint_json),
+                    result_json=(SELECT JSON_OBJECT('inputTokens',SUM(input_tokens),'outputTokens',SUM(output_tokens))
+                                 FROM agent_task_step WHERE task_id=?)
+                WHERE task_id=? AND status='RUNNING'
+                """).params(failure.UnconfirmedCost(), failure.UnconfirmedCost(), task.taskId(), task.taskId()).update();
+        Fail(task, "UPSTREAM", "模型回复不可用。");
+    }
 }

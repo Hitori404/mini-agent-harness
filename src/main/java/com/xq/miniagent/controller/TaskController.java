@@ -108,7 +108,8 @@ public class TaskController {
 
     /** 将可预期的请求异常 exception 映射为状态码，不返回凭据或数据库信息。 */
     @ExceptionHandler({TaskConflict.class, NoSuchElementException.class, SecurityException.class,
-            IllegalArgumentException.class})
+            IllegalArgumentException.class, org.springframework.http.converter.HttpMessageNotReadableException.class,
+            org.springframework.web.method.annotation.MethodArgumentTypeMismatchException.class})
     public ResponseEntity<?> Error(RuntimeException exception) {
         int status = 400;
         String error = "请求参数无效。";

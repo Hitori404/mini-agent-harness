@@ -93,6 +93,9 @@ public class TaskScheduler implements org.springframework.beans.factory.SmartIni
                 } catch (com.xq.miniagent.model.TemporaryModelFailure failure) {
                     retry.Retry(task, failure.UnconfirmedCost(), null);
                     return;
+                } catch (com.xq.miniagent.model.RejectedModelReply failure) {
+                    tasks.RejectModel(task, failure);
+                    return;
                 } catch (IllegalArgumentException exception) {
                     tasks.Fail(task, "INVALID", "任务参数或技能无效。");
                     return;

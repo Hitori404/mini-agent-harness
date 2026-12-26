@@ -50,11 +50,13 @@ public class TaskRetry {
         }
         long delayMicros = 1000L * delayMillis * (1L << (state.attempt() - 1));
         count = jdbc.sql("""
-                UPDATE agent_task SET status=?, checkpoint_json=?,unconfirmed_cost=?,
+                UPDATE agent_task SET status=?,
+                    checkpoint_json=IF(?,JSON_SET(checkpoint_json,'$.unconfirmedCost',CAST('true' AS JSON)),checkpoint_json),
+                    unconfirmed_cost=?,
                     retry_count=retry_count+?, next_retry_at=TIMESTAMPADD(MICROSECOND,?,COALESCE(?,CURRENT_TIMESTAMP(6))),
                     error_message=?,failure_kind=?
                 WHERE task_id=? AND status='RUNNING'
-                """).params(exhausted ? "FAILED" : "PENDING", journal.Encode(state), state.unconfirmedCost(),
+                """).params(exhausted ? "FAILED" : "PENDING", unconfirmedCost, state.unconfirmedCost(),
                 exhausted ? 0 : 1, delayMicros, interruptedAt, exhausted ? "已达到重试上限。" : null,
                 exhausted ? "UPSTREAM" : null, task.taskId()).update();
         if (count != 1) {

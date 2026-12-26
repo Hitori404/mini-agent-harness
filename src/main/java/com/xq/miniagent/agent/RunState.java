@@ -97,16 +97,21 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
 
     /** 生成最终回答和用量。 */
     public AgentResult Result() {
+        return Result(taskId);
+    }
+
+    /** 对持久化任务使用首次受理的 traceId，避免将任务编号误写成请求编号。 */
+    public AgentResult Result(String traceId) {
         if (phase != Phase.FINISH) {
             throw new IllegalStateException("任务尚未到达最终提交阶段。");
         }
-        return new AgentResult(request.sessionId(), taskId, reply.message().content(), steps,
+        return new AgentResult(request.sessionId(), traceId, reply.message().content(), steps,
                 inputTokens, outputTokens, estimated, options.Cost(inputTokens, outputTokens));
     }
 
     /** 使用首次受理的 traceId 生成待提交问答。 */
     public CompletedTurn Turn(String traceId) {
-        AgentResult result = Result();
+        AgentResult result = Result(traceId);
         return new CompletedTurn(traceId, request.message(), result.reply(), steps, inputTokens,
                 outputTokens, estimated, result.cost());
     }

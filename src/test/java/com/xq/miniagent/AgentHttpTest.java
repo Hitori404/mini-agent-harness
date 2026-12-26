@@ -65,6 +65,7 @@ class AgentHttpTest implements HttpHandler {
     private final java.util.concurrent.atomic.AtomicInteger writes = new java.util.concurrent.atomic.AtomicInteger();
     private volatile int released;
     private volatile boolean failDiscovery;
+    private volatile int remoteFailure;
     private volatile boolean invalidCursor;
 
     /** 在本机随机端口提供模型服务并启动示例。 */
@@ -627,6 +628,17 @@ class AgentHttpTest implements HttpHandler {
             case "tools/call":
                 remoteName = request.path("params").path("name").stringValue();
                 remoteArguments = request.path("params").path("arguments").toString();
+                if (remoteFailure == 404) {
+                    remoteFailure = 0;
+                    exchange.sendResponseHeaders(404, -1);
+                    return;
+                }
+                if (remoteFailure == -32602) {
+                    response.remove("result");
+                    response.putObject("error").put("code", remoteFailure).put("message", "invalid params");
+                    Send(exchange, response.toString());
+                    return;
+                }
                 if (dropBeforeWrite) {
                     return;
                 }
@@ -1105,5 +1117,98 @@ class AgentHttpTest implements HttpHandler {
         Api(path, "manager", null, retry, 409);
         assertEquals(1, writes.get());
         assertEquals(2, Steps(task).get(2).get("attemptNo").intValue());
+    }
+
+    /** 检查模型回显短凭据及认证头时，数据库快照、步骤、问答及公开结果均无泄露。 */
+    @Test
+    void RejectsCredentialEchoes() throws Exception {
+        var jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+        // 逐一验证含上下文的短密钥和未经许可的认证头。
+        for (String text : java.util.List.of("echo local value", "X-API-Key: leaked")) {
+            pendingCalls = """
+                    {"choices":[{"message":{"role":"assistant","content":"%s"}}]}
+                    """.formatted(text);
+            JsonNode task = Api("tasks", "caller", UUID.randomUUID().toString(), Body(sessionId, "查询"), 202);
+            JsonNode result = Await(task, "FAILED");
+            assertFalse(result.toString().contains(text));
+            assertFalse(Steps(task).toString().contains(text));
+            assertEquals(0, jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM agent_task t JOIN agent_task_step s USING(task_id)
+                    WHERE task_id=? AND (CAST(t.checkpoint_json AS CHAR) LIKE ? OR CAST(s.result_json AS CHAR) LIKE ?)
+                    """, Integer.class, task.get("taskId").stringValue(), "%" + text + "%", "%" + text + "%"));
+        }
+    }
+
+    /** 无法绑定正文或分页参数时也要有独立的请求编号。 */
+    @Test
+    void KeepsTraceForMalformedInput() throws Exception {
+        JsonNode malformed = Api("tasks", "caller", "a", "{", 400);
+        JsonNode invalid = Api("sessions/" + sessionId + "/tasks?limit=x", "caller", null, null, 400);
+        assertTrue(malformed.hasNonNull("traceId"));
+        assertTrue(invalid.hasNonNull("traceId"));
+        assertNotEquals(malformed.get("traceId"), invalid.get("traceId"));
+    }
+
+    /** 截断回复中的已知用量也需记入本次尝试，空回复必须保留未知费用。 */
+    @Test
+    void KeepsUsageForRejectedModelReply() throws Exception {
+        pendingCalls = """
+                {"choices":[{"finish_reason":"length","message":{"role":"assistant","content":"片段"}}],
+                "usage":{"prompt_tokens":23,"completion_tokens":5}}
+                """;
+        JsonNode first = Run(sessionId, "截断", null, 502);
+        JsonNode attempt = Steps(first).get(0);
+        assertEquals(23, attempt.get("inputTokens").intValue());
+        assertEquals(5, attempt.get("outputTokens").intValue());
+        assertFalse(attempt.get("unconfirmedCost").booleanValue());
+        pendingCalls = "{";
+        JsonNode second = Run(sessionId, "损坏", null, 502);
+        assertTrue(second.get("unconfirmedCost").booleanValue());
+        assertTrue(Steps(second).get(0).get("unconfirmedCost").booleanValue());
+    }
+
+    /** 请求一次远端操作。 */
+    private void RequestRemoteCall() {
+        pendingCalls = """
+                {"choices":[{"message":{"role":"assistant","tool_calls":[
+                  {"id":"r","type":"function","function":{"name":"mcp_note_read","arguments":"{}"}}
+                ]}}]}
+                """;
+    }
+
+    /** 会话失效不允许客户端私自重放有副作用的请求。 */
+    @Test
+    void DoesNotReplayAnExpiredMcpCall() throws Exception {
+        remoteFailure = 404;
+        RequestRemoteCall();
+        JsonNode task = Run(sessionId, "远端写入", null, 202);
+        assertEquals("UNKNOWN", task.get("status").stringValue());
+        assertEquals(0, writes.get());
+    }
+
+    /** 确认参数错误时按原编号把结果交回模型，不进入核实。 */
+    @Test
+    void PairsExplicitRemoteArgumentError() throws Exception {
+        remoteFailure = -32602;
+        RequestRemoteCall();
+        Run(sessionId, "远端参数", null, 200);
+        JsonNode result = lastInput.get("messages").get(3);
+        assertEquals("r", result.get("tool_call_id").stringValue());
+        assertTrue(result.get("content").stringValue().contains("失败"));
+        assertEquals(0, writes.get());
+    }
+
+    /** 新的快照大小限制不能阻止管理员终止已经暂停的旧任务。 */
+    @Test
+    void CanTerminateAfterReducingCheckpointLimit() throws Exception {
+        JsonNode task = LoseWrite();
+        checkpointBytes = 128;
+        Restart();
+        String path = "tasks/" + task.get("taskId").stringValue() + "/resolve";
+        String body = ForAttempt(task, """
+                {"decision":"TERMINATE","reason":"停止"}
+                """);
+        Api(path, "manager", null, body, 200);
+        Await(task, "FAILED");
     }
 }
