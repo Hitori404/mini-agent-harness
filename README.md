@@ -1,14 +1,14 @@
 # mini-agent-harness
 
-Java 21 单 Agent 执行框架。普通 Java 程序只需要 [harness-core](harness-core/pom.xml)。[harness-example](harness-example/pom.xml) 提供 Spring Boot HTTP 入口、Chat Completions 客户端、MySQL 存储、文件工具与可选的 MCP 服务。
+Java 21 单 Agent 执行框架。根工程打包一个 Spring Boot 应用，提供 HTTP 入口、Chat Completions 客户端、MySQL 存储、文件工具与可选的 MCP 服务。
 
-## 直接使用核心库
+## 构建与直接调用
 
 ```powershell
-.\mvnw.cmd -pl harness-core package
+.\mvnw.cmd package
 ```
 
-核心库的运行时只依赖 JDK。调用方实现 `ChatModel`、`SessionStore` 和 `RunResourceProvider`，再创建 [ReActAgent](harness-core/src/main/java/com/xq/miniagent/core/ReActAgent.java)。[AgentRunTest](harness-core/src/test/java/com/xq/miniagent/core/AgentRunTest.java) 演示了内存会话、自定义模型和工具。
+单独的核心 JAR 已停止交付。项目内仍可实现 `ChatModel`、`SessionStore` 和 `RunResourceProvider`，再创建 [ReActAgent](src/main/java/com/xq/miniagent/core/ReActAgent.java)。[AgentRunTest](src/test/java/com/xq/miniagent/core/AgentRunTest.java) 演示了内存会话、自定义模型和工具。
 
 ```java
 AgentOptions options = new AgentOptions(8192, null, null);
@@ -23,7 +23,7 @@ AgentResult result = agent.Run(request, UUID.randomUUID().toString());
 
 ## 启动示例
 
-准备 MySQL 8.0.19 或更新版本。首次使用先在 MySQL 创建数据库。应用启动时执行[建表脚本](harness-example/src/main/resources/schema.sql)，连接账户需有建表、外键、查询、插入和更新权限。
+准备 MySQL 8.0.19 或更新版本。首次使用先在 MySQL 创建数据库。应用启动时执行[建表脚本](src/main/resources/schema.sql)，连接账户需有建表、外键、查询、插入和更新权限。
 
 ```sql
 CREATE DATABASE IF NOT EXISTS mini_agent_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
@@ -39,7 +39,7 @@ $env:AGENT_MODEL_URL = Read-Host '模型完整 URL'
 $env:AGENT_MODEL_NAME = Read-Host '模型名'
 $env:AGENT_MODEL_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host '模型密钥' -AsSecureString)).Password
 .\mvnw.cmd package
-java -jar harness-example/target/harness-example-0.0.1-SNAPSHOT.jar
+java -jar target/mini-agent-harness-0.0.1-SNAPSHOT.jar
 ```
 
 在另一个终端调用本机服务。
@@ -67,4 +67,4 @@ $env:AGENT_TEST_DB_URL = 'jdbc:mysql://127.0.0.1:3306/mini_agent_harness_test'
 .\mvnw.cmd verify
 ```
 
-未提供测试地址时，MySQL 联调用例会跳过。[测试入口](harness-example/src/test/java/com/xq/miniagent/example/AgentHttpTest.java)只接受名称以 `mini_agent_harness_test` 开头且不带连接参数的专用测试库。
+未提供测试地址时，MySQL 联调用例会跳过。[测试入口](src/test/java/com/xq/miniagent/example/AgentHttpTest.java)只接受名称以 `mini_agent_harness_test` 开头且不带连接参数的专用测试库。
