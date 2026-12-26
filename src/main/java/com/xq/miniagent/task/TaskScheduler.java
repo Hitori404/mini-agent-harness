@@ -1,0 +1,87 @@
+package com.xq.miniagent.task;
+
+import com.xq.miniagent.agent.AgentRequest;
+import com.xq.miniagent.agent.ReActAgent;
+import com.xq.miniagent.agent.RunState;
+import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.scheduling.annotation.EnableScheduling;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+import tools.jackson.databind.ObjectMapper;
+
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/** 单个应用调度到期的会话队首。工作线程独立领取任务，不跨模型和工具调用持有事务。 */
+@Component("agentTaskScheduler")
+@EnableScheduling
+@ConditionalOnProperty(name = "agent.scheduling", matchIfMissing = true)
+public class TaskScheduler {
+    private static final Logger logger = LoggerFactory.getLogger(TaskScheduler.class);
+    private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
+    private final TaskRepository tasks;
+    private final TaskCompletionService completion;
+    private final ReActAgent agent;
+    private final ObjectMapper mapper;
+
+    /** 绑定队列 tasks、最终提交服务 completion、执行器 agent 和请求解码器 mapper。 */
+    public TaskScheduler(TaskRepository tasks, TaskCompletionService completion, ReActAgent agent, ObjectMapper mapper) {
+        this.tasks = tasks;
+        this.completion = completion;
+        this.agent = agent;
+        this.mapper = mapper;
+    }
+
+    /** 一次扫描只看已到期的队首，重复扫描由数据库条件更新去重。 */
+    @Scheduled(fixedDelayString = "${agent.scan-ms:1000}")
+    public void Scan() {
+        // 让不同会话独立等待外部服务。
+        for (String taskId : tasks.Due()) {
+            workers.execute(new Worker(taskId));
+        }
+    }
+
+    /** 停止派发，等待已取得执行权的线程退出。 */
+    @PreDestroy
+    public void Stop() {
+        workers.close();
+    }
+
+    /** 仅携带候选任务编号的单次执行。 */
+    private final class Worker implements Runnable {
+        private final String taskId;
+
+        /** 保存本次尝试领取的 taskId。 */
+        Worker(String taskId) {
+            this.taskId = taskId;
+        }
+
+        /** 领取队首并执行。数据库故障保留现场供重启恢复，不写入伪造的失败或成功。 */
+        @Override
+        public void run() {
+            try {
+                TaskRecord task = tasks.Claim(taskId);
+                if (task == null) {
+                    return;
+                }
+                RunState state;
+                try {
+                    AgentRequest request = mapper.readValue(task.requestJson(), AgentRequest.class);
+                    state = agent.Resume(request, taskId, null);
+                } catch (IllegalArgumentException exception) {
+                    tasks.Fail(task, "任务参数或技能无效。");
+                    return;
+                } catch (IllegalStateException exception) {
+                    tasks.Fail(task, "模型或工具服务异常。");
+                    return;
+                }
+                completion.Complete(task, state);
+            } catch (RuntimeException exception) {
+                logger.error("任务暂停 taskId={} type={}", taskId, exception.getClass().getSimpleName());
+            }
+        }
+    }
+}

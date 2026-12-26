@@ -42,6 +42,11 @@ class AgentHttpTest implements HttpHandler {
     private ConfigurableApplicationContext application;
     private URI endpoint;
     private volatile JsonNode lastInput;
+    private final java.util.concurrent.CountDownLatch paused = new java.util.concurrent.CountDownLatch(1);
+    private final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+    private final java.util.concurrent.atomic.AtomicInteger requests = new java.util.concurrent.atomic.AtomicInteger();
+    private volatile String pauseMessage;
+    private boolean scheduling = true;
     private volatile String pendingCalls;
     private volatile String remoteName;
     private volatile int released;
@@ -53,6 +58,7 @@ class AgentHttpTest implements HttpHandler {
     void Start() throws IOException {
         upstream = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         upstream.createContext("/", this);
+        upstream.setExecutor(java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor());
         upstream.start();
         StartApplication();
     }
@@ -61,6 +67,7 @@ class AgentHttpTest implements HttpHandler {
     private void StartApplication() {
         String base = "http://127.0.0.1:" + upstream.getAddress().getPort();
         application = SpringApplication.run(MiniAgentHarnessApplication.class,
+                "--agent.scheduling=" + scheduling, "--agent.scan-ms=50",
                 "--server.port=0", "--agent.api-key=caller", "--agent.admin-key=manager", "--spring.datasource.url=" + System.getenv("AGENT_TEST_DB_URL"),
                 "--agent.workspace=" + workspace, "--agent.model.url=" + base + "/chat",
                 "--agent.model.name=local", "--agent.model.api-key=local", "--agent.mcp-url=" + base + "/mcp");
@@ -71,6 +78,7 @@ class AgentHttpTest implements HttpHandler {
     /** 每个用例结束后释放 HTTP 服务和数据库连接池。 */
     @AfterEach
     void Stop() {
+        release.countDown();
         if (application != null) {
             application.close();
         }
@@ -197,6 +205,7 @@ class AgentHttpTest implements HttpHandler {
     /** 只有授权的新请求占用序号。重复请求沿用任务编号，冲突和无凭据请求均不改变队列。 */
     @Test
     void AcceptsOncePerSessionAndKey() throws Exception {
+        StopScheduling();
         String body = Body(sessionId, "学习");
         Api("tasks", null, "key", body, 401);
         Api("tasks", "bad", "key", body, 401);
@@ -231,6 +240,7 @@ class AgentHttpTest implements HttpHandler {
     /** 并发首次受理时只能创建一个任务，每个 HTTP 请求仍有独立编号。 */
     @Test
     void DeduplicatesConcurrentRequests() throws Exception {
+        StopScheduling();
         String body = Body(sessionId, "一次");
         var left = StartRequest("tasks", "one", body);
         var right = StartRequest("tasks", "one", body);
@@ -247,6 +257,7 @@ class AgentHttpTest implements HttpHandler {
     @Test
     @EnabledIfEnvironmentVariable(named = "AGENT_TEST_FAULTS", matches = "true")
     void RollsBackSubmissionIfHeadCannotBeUpdated() throws Exception {
+        StopScheduling();
         var jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
         String trigger = "queue_" + sessionId.replace("-", "");
         jdbc.execute("CREATE TRIGGER " + trigger + " BEFORE UPDATE ON agent_session_queue FOR EACH ROW "
@@ -259,6 +270,91 @@ class AgentHttpTest implements HttpHandler {
         }
         JsonNode first = Api("tasks", "caller", "old", Body(sessionId, "重新受理"), 202);
         assertEquals(1, first.path("sequenceNo").longValue());
+    }
+
+    /** 重启时暂不启用调度，便于观察受理状态。 */
+    private void StopScheduling() {
+        application.close();
+        scheduling = false;
+        StartApplication();
+    }
+
+    /** 按任务 task 轮询直到出现 status，超时报告最后一次观察。 */
+    private JsonNode Await(JsonNode task, String status) throws Exception {
+        String path = "tasks/" + task.get("taskId").stringValue();
+        long deadline = System.nanoTime() + 10_000_000_000L;
+        JsonNode current;
+        // 通过公开状态观察调度，避免假设数据库或线程的执行速度。
+        do {
+            current = Api(path, "caller", null, null, 200);
+            if (status.equals(current.path("status").stringValue())) {
+                return current;
+            }
+            Thread.sleep(30);
+        } while (System.nanoTime() < deadline);
+        throw new AssertionError(current.toString());
+    }
+
+    /** 队首阻塞时，其他会话可完成。同一会话后续任务等到记忆提交才启动。 */
+    @Test
+    void SchedulesOnlySessionHeads() throws Exception {
+        pauseMessage = "记住：first";
+        String body = Body(sessionId, pauseMessage);
+        JsonNode first = Api("tasks", "caller", "one", body, 202);
+        assertTrue(paused.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        JsonNode second = Api("tasks", "caller", "two", Body(sessionId, "second"), 202);
+        JsonNode other = Api("tasks", "caller", "one", Body(sessionId + "B", "independent"), 202);
+        Await(other, "SUCCEEDED");
+        Await(second, "PENDING");
+        assertEquals(first.get("taskId"), Api("tasks", "caller", "one", body, 202).get("taskId"));
+        assertEquals(2, requests.get());
+        release.countDown();
+        Await(first, "SUCCEEDED");
+        Await(second, "SUCCEEDED");
+        assertTrue(lastInput.toString().contains("本会话的长期记忆"));
+        assertTrue(lastInput.toString().contains("收到"));
+        assertEquals("收到", Api("tasks", "caller", "one", body, 200).path("reply").stringValue());
+        assertEquals(3, requests.get());
+    }
+
+    /** 拒绝最后一次队首更新，确认已经写入事务的问答和会话也会一起回滚。 */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "AGENT_TEST_FAULTS", matches = "true")
+    void RollsBackFinalSubmission() throws Exception {
+        var jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+        String trigger = "finish_" + sessionId.replace("-", "");
+        jdbc.execute("CREATE TRIGGER " + trigger + " BEFORE UPDATE ON agent_session_queue FOR EACH ROW "
+                + "BEGIN IF NEW.session_id='" + sessionId + "' AND NEW.head_task_id IS NULL "
+                + "AND OLD.head_task_id IS NOT NULL THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test'; END IF; END");
+        JsonNode task;
+        try {
+            task = Api("tasks", "caller", "final", Body(sessionId, "记住：rollback"), 202);
+            Await(task, "RUNNING");
+            application.close();
+        } finally {
+            StartApplication();
+            jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+            jdbc.execute("DROP TRIGGER " + trigger);
+        }
+        Await(task, "RUNNING");
+        assertEquals(1, requests.get());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM agent_turn WHERE session_id=?", Integer.class, sessionId));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM agent_session WHERE session_id=?", Integer.class, sessionId));
+        assertEquals(task.get("taskId").stringValue(), jdbc.queryForObject(
+                "SELECT head_task_id FROM agent_session_queue WHERE session_id=?", String.class, sessionId));
+    }
+
+    /** 明确失败的任务保留失败记录并放行后续任务，同键重提不再请求模型。 */
+    @Test
+    void FailedHeadReleasesQueue() throws Exception {
+        pendingCalls = "{}";
+        String body = Body(sessionId, "失败");
+        JsonNode first = Api("tasks", "caller", "fail", body, 202);
+        JsonNode next = Api("tasks", "caller", "ok", Body(sessionId, "继续"), 202);
+        Await(first, "FAILED");
+        Await(next, "SUCCEEDED");
+        assertEquals("FAILED", Api("tasks", "caller", "fail", body, 200).path("status").stringValue());
+        assertEquals(2, requests.get());
     }
 
     /** 按 exchange 的路径模拟模型或 MCP，整个测试不使用远程连接。 */
@@ -275,7 +371,17 @@ class AgentHttpTest implements HttpHandler {
                 HandleMcp(exchange, request);
                 return;
             }
+            requests.incrementAndGet();
             lastInput = request;
+            if (pauseMessage != null && pauseMessage.equals(request.path("messages").get(request.path("messages").size() - 1)
+                    .path("content").stringValue(""))) {
+                paused.countDown();
+                try {
+                    release.await(15, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             String reply = pendingCalls;
             pendingCalls = null;
             if (reply == null) {

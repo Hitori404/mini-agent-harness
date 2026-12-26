@@ -24,3 +24,4 @@ agent:
   output-price: ${AGENT_OUTPUT_PRICE:}
   api-key: ${AGENT_API_KEY:}
   admin-key: ${AGENT_ADMIN_KEY:}
+  scan-ms: ${AGENT_SCAN_MS:1000}

@@ -65,4 +65,63 @@ public class TaskRepository {
                 """).params(taskId, session).update();
         return Get(taskId);
     }
+
+    /** 取一批已经到期的队首编号，扫描本身不占用执行权。 */
+    public java.util.List<String> Due() {
+        return jdbc.sql("""
+                SELECT t.task_id FROM agent_task t JOIN agent_session_queue q ON q.head_task_id=t.task_id
+                WHERE t.status='PENDING' AND t.next_retry_at<=CURRENT_TIMESTAMP(6)
+                ORDER BY t.next_retry_at LIMIT 32
+                """).query(String.class).list();
+    }
+
+    /** 仅在 taskId 仍是到期队首时启动并返回任务，竞争失败返回 null。 */
+    @Transactional
+    public TaskRecord Claim(String taskId) {
+        String session = Get(taskId).sessionId();
+        if (!IsHead(session, taskId)) {
+            return null;
+        }
+        int count = jdbc.sql("""
+                UPDATE agent_task SET status='RUNNING', started=TRUE
+                WHERE task_id=? AND status='PENDING' AND next_retry_at<=CURRENT_TIMESTAMP(6)
+                """).param(taskId).update();
+        if (count == 0) {
+            return null;
+        }
+        return jdbc.sql(selectTask + " WHERE task_id=? FOR UPDATE").param(taskId).query(TaskRecord.class).single();
+    }
+
+    /** 锁定 session 的队列，确认 taskId 是否在队首。调用方必须处于事务内。 */
+    public boolean IsHead(String session, String taskId) {
+        String head = jdbc.sql("""
+                SELECT COALESCE(head_task_id,'') FROM agent_session_queue WHERE session_id=? FOR UPDATE
+                """).param(session).query(String.class).single();
+        return taskId.equals(head);
+    }
+
+    /** 当前 task 已结束。在原事务内将队首先后交给下一项未结束的任务或置空。 */
+    public void Advance(TaskRecord task) {
+        String next = jdbc.sql("""
+                SELECT task_id FROM agent_task WHERE session_id=? AND sequence_no>?
+                AND status NOT IN ('CANCELLED','FAILED','SUCCEEDED')
+                ORDER BY sequence_no LIMIT 1 FOR UPDATE
+                """).params(task.sessionId(), task.sequenceNo()).query(String.class).optional().orElse(null);
+        int count = jdbc.sql("""
+                UPDATE agent_session_queue SET head_task_id=? WHERE session_id=? AND head_task_id=?
+                """).params(next, task.sessionId(), task.taskId()).update();
+        if (count != 1) {
+            throw new TaskConflict("任务已离开队首。");
+        }
+    }
+
+    /** 将仍在执行的 task 标为明确失败，保存公开原因 reason 并放行下一项。 */
+    @Transactional
+    public void Fail(TaskRecord task, String reason) {
+        if (IsHead(task.sessionId(), task.taskId()) && jdbc.sql("""
+                UPDATE agent_task SET status='FAILED', error_message=? WHERE task_id=? AND status='RUNNING'
+                """).params(reason, task.taskId()).update() == 1) {
+            Advance(task);
+        }
+    }
 }

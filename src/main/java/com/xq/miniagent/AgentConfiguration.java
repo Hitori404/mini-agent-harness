@@ -1,6 +1,5 @@
 package com.xq.miniagent;
 
-import com.xq.miniagent.agent.Agent;
 import com.xq.miniagent.agent.AgentOptions;
 import com.xq.miniagent.agent.ReActAgent;
 import com.xq.miniagent.tool.RunResourceProvider;
@@ -27,7 +26,7 @@ public class AgentConfiguration {
      * @return 负责串行处理同一会话的共享 Agent
      */
     @Bean
-    public Agent CreateAgent(ChatModel chatModel, SessionStore sessionStore, RunResourceProvider resourceProvider,
+    public ReActAgent CreateAgent(ChatModel chatModel, SessionStore sessionStore, RunResourceProvider resourceProvider,
                              @Value("${agent.context-tokens}") int contextTokens,
                              @Value("${agent.input-price}") BigDecimal inputPrice,
                              @Value("${agent.output-price}") BigDecimal outputPrice) {
