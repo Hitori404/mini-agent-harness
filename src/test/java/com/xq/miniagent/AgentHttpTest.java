@@ -53,6 +53,8 @@ class AgentHttpTest implements HttpHandler {
     private volatile int toolRounds;
     private volatile String followingReply;
     private volatile String remoteName;
+    private volatile boolean loseRemoteReply;
+    private final java.util.concurrent.atomic.AtomicInteger writes = new java.util.concurrent.atomic.AtomicInteger();
     private volatile int released;
     private volatile boolean failDiscovery;
     private volatile boolean invalidCursor;
@@ -596,6 +598,10 @@ class AgentHttpTest implements HttpHandler {
                 break;
             case "tools/call":
                 remoteName = request.path("params").path("name").stringValue();
+                writes.incrementAndGet();
+                if (loseRemoteReply) {
+                    return;
+                }
                 result.putArray("content").addObject().put("type", "text").put("text", "远程笔记");
                 break;
             default:
@@ -674,5 +680,34 @@ class AgentHttpTest implements HttpHandler {
         Await(next, "FAILED");
         assertEquals(4, Steps(task).size());
         assertEquals(1, Steps(next).size());
+    }
+
+    /** 模拟远端已写入但连接中断，同轮第二项操作绝不能启动。 */
+    private JsonNode LoseWrite() throws Exception {
+        loseRemoteReply = true;
+        pendingCalls = """
+                {"choices":[{"message":{"role":"assistant","tool_calls":[
+                {"id":"x","type":"function","function":{"name":"mcp_note_read","arguments":"{}"}},
+                {"id":"y","type":"function","function":{"name":"read_file","arguments":"{}"}}
+                ]}}]}
+                """;
+        JsonNode task = Api("run", "caller", "write", Body(sessionId, "写入"), 202);
+        assertEquals("UNKNOWN", task.path("status").stringValue());
+        assertEquals(1, writes.get());
+        assertEquals(1, requests.get());
+        assertEquals(2, Steps(task).size());
+        return task;
+    }
+
+    /** 未知写入暂停原会话，独立会话照常完成。 */
+    @Test
+    void BlocksOnlyTheSessionWithAnUnknownWrite() throws Exception {
+        JsonNode task = LoseWrite();
+        JsonNode next = Api("tasks", "caller", "next", Body(sessionId, "后续"), 202);
+        Run(sessionId + "B", "其他会话", null, 200);
+        Await(next, "PENDING");
+        Await(task, "UNKNOWN");
+        assertEquals(1, writes.get());
+        assertEquals("UNKNOWN", Steps(task).get(1).get("status").stringValue());
     }
 }

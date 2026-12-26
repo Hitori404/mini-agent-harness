@@ -11,4 +11,24 @@ public interface Tool {
      * @throws ToolFailure 参数或操作失败时，携带可以交给模型的提示
      */
     String Execute(String argumentsJson);
+
+    /** 提供执行信息 context，旧工具仍只接收 argumentsJson。 */
+    default String Execute(String argumentsJson, ToolExecutionContext context) {
+        return Execute(argumentsJson);
+    }
+
+    /** 未声明的工具保守处理为未知。 */
+    default ToolRetrySafety RetrySafety() {
+        return ToolRetrySafety.UNKNOWN;
+    }
+
+    /** 返回远端当前仍保证的幂等条件标识。缺失或变化时禁止重放。 */
+    default String IdempotencyCondition() {
+        return null;
+    }
+
+    /** 返回恢复时需要核对的身份和重试保证。 */
+    default ToolIdentity Identity() {
+        return new ToolIdentity(Definition(), RetrySafety(), IdempotencyCondition());
+    }
 }

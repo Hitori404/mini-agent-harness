@@ -91,7 +91,11 @@ final class Workspace {
             Path temporary = Files.createTempFile(file.getParent(), ".write-", ".tmp");
             try {
                 Files.writeString(temporary, content, StandardCharsets.UTF_8, LinkOption.NOFOLLOW_LINKS);
-                Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                try {
+                    Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException exception) {
+                    throw new UnknownToolOutcome();
+                }
             } finally {
                 Files.deleteIfExists(temporary);
             }

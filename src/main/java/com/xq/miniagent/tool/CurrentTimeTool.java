@@ -17,4 +17,10 @@ final class CurrentTimeTool extends LocalTool {
     protected String Execute(ObjectNode parameters) {
         return OffsetDateTime.now().toString();
     }
+
+    /** 该查询不会修改会话或外部系统。 */
+    @Override
+    public ToolRetrySafety RetrySafety() {
+        return ToolRetrySafety.READ_ONLY;
+    }
 }

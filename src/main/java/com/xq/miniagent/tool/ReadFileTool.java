@@ -18,4 +18,10 @@ final class ReadFileTool extends LocalTool {
     protected String Execute(ObjectNode parameters) {
         return workspace.ReadFile(parameters.get("path").stringValue());
     }
+
+    /** 该查询不会修改会话或外部系统。 */
+    @Override
+    public ToolRetrySafety RetrySafety() {
+        return ToolRetrySafety.READ_ONLY;
+    }
 }

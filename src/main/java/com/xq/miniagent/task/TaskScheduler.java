@@ -76,6 +76,9 @@ public class TaskScheduler {
                 try {
                     AgentRequest request = mapper.readValue(task.requestJson(), AgentRequest.class);
                     state = agent.Resume(request, taskId, new TaskCheckpoints(taskId, journal));
+                } catch (com.xq.miniagent.tool.UnknownToolOutcome failure) {
+                    retry.LostTool(task);
+                    return;
                 } catch (com.xq.miniagent.model.TemporaryModelFailure failure) {
                     retry.Retry(task, failure.UnconfirmedCost());
                     return;

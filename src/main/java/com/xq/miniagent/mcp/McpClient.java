@@ -2,6 +2,7 @@ package com.xq.miniagent.mcp;
 
 import com.xq.miniagent.tool.ToolDefinition;
 import com.xq.miniagent.tool.ToolFailure;
+import com.xq.miniagent.tool.UnknownToolOutcome;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tools.jackson.core.JacksonException;
@@ -116,7 +117,12 @@ public class McpClient implements AutoCloseable {
         ObjectNode params = objectMapper.createObjectNode();
         params.put("name", name);
         params.set("arguments", arguments);
-        JsonNode result = Request("tools/call", params);
+        JsonNode result;
+        try {
+            result = Request("tools/call", params);
+        } catch (ToolFailure exception) {
+            throw new UnknownToolOutcome();
+        }
         if (result.path("isError").booleanValue(false)) {
             throw new ToolFailure("MCP 工具报告执行失败");
         }
@@ -125,7 +131,7 @@ public class McpClient implements AutoCloseable {
         }
         JsonNode content = result.path("content");
         if (!content.isArray()) {
-            throw new ToolFailure("MCP 工具缺少返回内容");
+            throw new UnknownToolOutcome();
         }
         List<String> text = new ArrayList<>();
         // 保留工具返回的文本顺序，跳过图片等无法作为文本展示的内容。
@@ -135,7 +141,7 @@ public class McpClient implements AutoCloseable {
             }
         }
         if (!content.isEmpty() && text.isEmpty()) {
-            throw new ToolFailure("MCP 工具没有返回可用的文本或结构化内容");
+            throw new UnknownToolOutcome();
         }
         return String.join("\n", text);
     }

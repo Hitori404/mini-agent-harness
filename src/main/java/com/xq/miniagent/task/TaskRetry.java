@@ -63,4 +63,31 @@ public class TaskRetry {
             tasks.Advance(task);
         }
     }
+
+    /** 对 task 丢失的工具响应按原声明处理，幂等条件变化时保留原调用供核实。 */
+    @Transactional
+    public void LostTool(TaskRecord task) {
+        if (!tasks.IsHead(task.sessionId(), task.taskId())) {
+            throw new TaskConflict("任务已离开队首。");
+        }
+        RunState state = journal.Load(task.taskId());
+        var identity = state.identities().get(state.Call().name());
+        String status = jdbc.sql("""
+                SELECT status FROM agent_task_step WHERE task_id=? AND step_no=? AND attempt_no=? FOR UPDATE
+                """).params(task.taskId(), state.step(), state.attempt()).query(String.class).single();
+        if ("RUNNING".equals(status) && identity != null && identity.CanRetry()) {
+            Retry(task, false);
+            return;
+        }
+        int changed = jdbc.sql("""
+                UPDATE agent_task_step SET status='UNKNOWN', finished_at=CURRENT_TIMESTAMP(6)
+                WHERE task_id=? AND step_no=? AND attempt_no=? AND status IN ('RUNNING','RETRY')
+                """).params(task.taskId(), state.step(), state.attempt()).update();
+        if (changed != 1 || jdbc.sql("""
+                UPDATE agent_task SET status='UNKNOWN',error_message='工具操作结果待核实。'
+                WHERE task_id=? AND status='RUNNING'
+                """).param(task.taskId()).update() != 1) {
+            throw new TaskConflict("该次工具尝试已处理。");
+        }
+    }
 }

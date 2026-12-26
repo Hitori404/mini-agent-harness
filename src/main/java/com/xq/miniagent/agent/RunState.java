@@ -8,6 +8,9 @@ import com.xq.miniagent.session.ConversationContext;
 import com.xq.miniagent.tool.ToolCall;
 import com.xq.miniagent.tool.ToolDefinition;
 import com.xq.miniagent.tool.ToolResult;
+import com.xq.miniagent.tool.ToolIdentity;
+import com.xq.miniagent.tool.ToolExecutionContext;
+import java.util.Map;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -19,7 +22,7 @@ import java.util.List;
  */
 public record RunState(String taskId, AgentRequest request, AgentOptions options, Phase phase,
                        int round, int step, boolean started, int attempt, String operationId, ContextSnapshot context,
-                       List<ChatMessage> input, List<ToolDefinition> definitions, ModelReply reply,
+                       List<ChatMessage> input, List<ToolDefinition> definitions, Map<String, ToolIdentity> identities, ModelReply reply,
                        int nextTool, ToolResult toolResult, List<String> steps,
                        long inputTokens, long outputTokens, boolean estimated, boolean unconfirmedCost) {
 
@@ -30,14 +33,16 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
     public RunState {
         input = List.copyOf(input);
         definitions = List.copyOf(definitions);
+        identities = Map.copyOf(identities);
         steps = List.copyOf(steps);
     }
 
     /** 用请求 request、任务 taskId、配置 options、初始现场 context 和工具 definitions 建立第一轮。 */
     static RunState Initial(AgentRequest request, String taskId, AgentOptions options,
-                            ContextSnapshot context, List<ToolDefinition> definitions) {
+                            ContextSnapshot context, List<ToolDefinition> definitions,
+                            Map<String, ToolIdentity> identities) {
         return new RunState(taskId, request, options, Phase.CALL_MODEL, 1, 1, false, 0, null, context,
-                List.of(), definitions, null, 0, null, List.of(), 0, 0, false, false);
+                List.of(), definitions, identities, null, 0, null, List.of(), 0, 0, false, false);
     }
 
     /** 返回本轮可见定义。最后一轮只接受文本。 */
@@ -54,7 +59,7 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
     RunState Begin(ContextSnapshot snapshot, List<ChatMessage> messages) {
         String operation = phase == Phase.EXECUTE_TOOL ? taskId + "-" + step : null;
         return new RunState(taskId, request, options, phase, round, step, true, attempt + 1, operation, snapshot,
-                messages, definitions, reply, nextTool, null, steps, inputTokens, outputTokens, estimated, unconfirmedCost);
+                messages, definitions, identities, reply, nextTool, null, steps, inputTokens, outputTokens, estimated, unconfirmedCost);
     }
 
     /** 将模型回复 response 加入本次对话 conversation，决定执行工具或等待提交问答。 */
@@ -68,7 +73,7 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
         history.add("第 " + round + " 轮调用模型");
         try {
             return new RunState(taskId, request, options, next, round, step + 1, false, 0, null, conversation.Snapshot(),
-                    List.of(), definitions, response, 0, null, history, Math.addExact(inputTokens, response.inputTokens()),
+                    List.of(), definitions, identities, response, 0, null, history, Math.addExact(inputTokens, response.inputTokens()),
                     Math.addExact(outputTokens, response.outputTokens()), estimated || response.estimated(), unconfirmedCost);
         } catch (ArithmeticException exception) {
             throw new IllegalStateException("模型累计用量超出支持的范围。", exception);
@@ -87,7 +92,7 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
         history.add("工具 " + name + (result.success() ? " 成功" : " 失败"));
         return new RunState(taskId, request, options, last ? Phase.CALL_MODEL : Phase.EXECUTE_TOOL,
                 last ? round + 1 : round, step + 1, false, 0, null, conversation.Snapshot(), List.of(), definitions,
-                reply, nextTool + 1, result, history, inputTokens, outputTokens, estimated, unconfirmedCost);
+                identities, reply, nextTool + 1, result, history, inputTokens, outputTokens, estimated, unconfirmedCost);
     }
 
     /** 生成最终回答和用量。 */
@@ -109,6 +114,11 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
     /** 沿用原调用位置与用量，对可能已计费的模型尝试保留不确定标记。 */
     public RunState WithUnconfirmedCost() {
         return new RunState(taskId, request, options, phase, round, step, started, attempt, operationId, context,
-                input, definitions, reply, nextTool, toolResult, steps, inputTokens, outputTokens, estimated, true);
+                input, definitions, identities, reply, nextTool, toolResult, steps, inputTokens, outputTokens, estimated, true);
+    }
+
+    /** 返回本次尝试实际传递给工具的执行信息。 */
+    public ToolExecutionContext ExecutionContext() {
+        return new ToolExecutionContext(taskId, round, Call().id(), operationId, attempt);
     }
 }

@@ -76,7 +76,7 @@ public final class ReActAgent implements Agent {
                 List<ConversationTurn> recent = sessionStore.LoadRecent(sessionId, memory.compressedThrough());
                 ConversationContext conversation = new ConversationContext(memory, recent, request.message(),
                         resources.SkillText(), options.contextTokens());
-                state = RunState.Initial(request, taskId, options, conversation.Snapshot(), tools.Definitions());
+                state = RunState.Initial(request, taskId, options, conversation.Snapshot(), tools.Definitions(), tools.Identities());
             }
             return Execute(state, tools, checkpoints);
         }
@@ -94,6 +94,9 @@ public final class ReActAgent implements Agent {
             if (state.phase() == RunState.Phase.CALL_MODEL && !state.started()) {
                 messages = conversation.Messages(chatModel, state.AvailableTools());
             }
+            if (state.started() && state.phase() == RunState.Phase.EXECUTE_TOOL) {
+                tools.CheckRetry(state.Call(), state.identities().get(state.Call().name()));
+            }
             state = state.Begin(conversation.Snapshot(), messages);
             if (checkpoints != null) {
                 checkpoints.Save(state);
@@ -105,7 +108,7 @@ public final class ReActAgent implements Agent {
                 state = state.AfterModel(reply, conversation);
             } else {
                 ToolCall call = state.Call();
-                state = state.AfterTool(tools.Execute(call), tools.DisplayName(call.name()));
+                state = state.AfterTool(tools.Execute(call, state.ExecutionContext()), tools.DisplayName(call.name()));
             }
             if (checkpoints != null) {
                 checkpoints.Save(state);

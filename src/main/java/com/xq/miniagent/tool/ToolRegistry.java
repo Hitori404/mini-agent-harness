@@ -40,16 +40,39 @@ public final class ToolRegistry {
 
     /** 按 toolCall 的名称执行工具，参数和工具执行错误转换为相同编号的失败结果。 */
     public ToolResult Execute(ToolCall toolCall) {
+        return Execute(toolCall, null);
+    }
+
+    /** 保留本次执行中所有工具的身份和安全性声明。 */
+    public Map<String, ToolIdentity> Identities() {
+        Map<String, ToolIdentity> identities = new LinkedHashMap<>();
+        // 按模型可见名称登记原始身份，后续调用复用该目录。
+        for (Tool tool : tools.values()) {
+            identities.put(tool.Definition().name(), tool.Identity());
+        }
+        return Map.copyOf(identities);
+    }
+
+    /** 在重放 toolCall 之前核对原始身份 original 和当前的幂等保证。 */
+    public void CheckRetry(ToolCall toolCall, ToolIdentity original) {
+        Tool current = tools.get(toolCall.name());
+        if (current == null || original == null || !original.CanRetry() || !original.equals(current.Identity())) {
+            throw new UnknownToolOutcome();
+        }
+    }
+
+    /** 使用 context 和原始 toolCall 执行一次操作，仅将明确的失败交回模型。 */
+    public ToolResult Execute(ToolCall toolCall, ToolExecutionContext context) {
         Tool tool = tools.get(toolCall.name());
         if (tool == null) {
             return new ToolResult(toolCall.id(), false, "工具执行失败，工具未注册，请从本次工具列表中选择");
         }
         try {
-            return new ToolResult(toolCall.id(), true, tool.Execute(toolCall.argumentsJson()));
+            return new ToolResult(toolCall.id(), true, tool.Execute(toolCall.argumentsJson(), context));
         } catch (ToolFailure exception) {
             return new ToolResult(toolCall.id(), false, "工具执行失败，" + exception.getMessage());
         } catch (RuntimeException exception) {
-            throw new RuntimeException("工具执行异常。", exception);
+            throw new UnknownToolOutcome();
         }
     }
 }

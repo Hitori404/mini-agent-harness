@@ -11,6 +11,9 @@ import com.xq.miniagent.tool.Tool;
 import com.xq.miniagent.tool.RunResourceProvider;
 import com.xq.miniagent.tool.RunResources;
 import com.xq.miniagent.tool.ToolCall;
+import com.xq.miniagent.tool.ToolExecutionContext;
+import com.xq.miniagent.tool.ToolRetrySafety;
+import com.xq.miniagent.tool.UnknownToolOutcome;
 import com.xq.miniagent.tool.ToolDefinition;
 import com.xq.miniagent.tool.ToolFailure;
 import org.junit.jupiter.api.Test;
@@ -267,6 +270,7 @@ class AgentRunTest {
     /** 保存最新现场，第三步结束时中断一次。 */
     private static final class MemoryCheckpoint implements CheckpointStore {
         RunState saved;
+        boolean interrupt = true;
 
         /** 返回上一次已提交的现场。 */
         public RunState Load() {
@@ -276,7 +280,7 @@ class AgentRunTest {
         /** 保存 state 并模拟应用在第三步后退出。 */
         public void Save(RunState state) {
             saved = state;
-            if (state.step() == 4 && !state.started()) {
+            if (interrupt && state.step() == 4 && !state.started()) {
                 throw new InterruptedRun();
             }
         }
@@ -286,6 +290,30 @@ class AgentRunTest {
     private static final class EchoTool implements Tool {
         int executed;
         String name = "echo";
+        String condition;
+        final List<ToolExecutionContext> attempts = new ArrayList<>();
+
+        /** 用 condition 模拟远端认可的去重条件。 */
+        @Override
+        public ToolRetrySafety RetrySafety() {
+            return condition == null ? ToolRetrySafety.UNKNOWN : ToolRetrySafety.IDEMPOTENT;
+        }
+
+        /** 返回当前有效的去重条件。 */
+        @Override
+        public String IdempotencyCondition() {
+            return condition;
+        }
+
+        /** 记录 context，并模拟首次执行 argumentsJson 时响应丢失。 */
+        @Override
+        public String Execute(String argumentsJson, ToolExecutionContext context) {
+            attempts.add(context);
+            if (condition != null && attempts.size() == 1) {
+                throw new UnknownToolOutcome();
+            }
+            return Execute(argumentsJson);
+        }
 
         /** 返回测试工具定义。 */
         @Override
@@ -381,5 +409,39 @@ class AgentRunTest {
         public void close() {
             closed++;
         }
+    }
+
+    /** 只有原条件仍成立时才重试。同参数的新操作使用新编号。 */
+    @Test
+    void ReusesOnlyTheOriginalOperation() {
+        EchoTool tool = new EchoTool();
+        tool.condition = "guarantee-1";
+        resources.tools = List.of(tool);
+        List<ToolCall> calls = List.of(new ToolCall("a", "echo", "same"), new ToolCall("b", "echo", "same"));
+        model.replies.add(new ModelReply(new ChatMessage("assistant", null, calls, null), 1, 1, false));
+        model.replies.add(new ModelReply(ChatMessage.Text("assistant", "完成"), 2, 1, false));
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        checkpoint.interrupt = false;
+        ReActAgent runner = new ReActAgent(model, store, resources, new AgentOptions(2048, null, null));
+        AgentRequest request = new AgentRequest("study", "执行", null);
+        try {
+            runner.Resume(request, "op", checkpoint);
+            fail("应暂停");
+        } catch (UnknownToolOutcome expected) {
+            assertEquals(tool.attempts.getFirst().operationId(), checkpoint.saved.operationId());
+        }
+        tool.condition = "guarantee-2";
+        try {
+            runner.Resume(request, "op", checkpoint);
+            fail("条件已失效");
+        } catch (UnknownToolOutcome expected) {
+            assertEquals(1, tool.attempts.size());
+        }
+        tool.condition = "guarantee-1";
+        runner.Resume(request, "op", checkpoint);
+        assertEquals(3, tool.attempts.size());
+        ToolExecutionContext first = tool.attempts.getFirst();
+        assertEquals(new ToolExecutionContext("op", 1, "a", first.operationId(), 2), tool.attempts.get(1));
+        assertNotEquals(first.operationId(), tool.attempts.getLast().operationId());
     }
 }
