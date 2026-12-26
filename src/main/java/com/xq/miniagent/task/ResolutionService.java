@@ -32,6 +32,9 @@ public class ResolutionService {
         }
         resolution.Validate();
         RunState before = journal.Load(taskId);
+        if (!resolution.operationId().equals(before.operationId()) || resolution.attemptNo() != before.attempt()) {
+            throw new TaskConflict("待核实的操作或尝试已改变。");
+        }
         RunState after = before;
         String status;
         String result = null;

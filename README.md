@@ -26,7 +26,7 @@ AgentRequest request = new AgentRequest("study", "现在几点？", null);
 AgentResult result = agent.Run(request, UUID.randomUUID().toString());
 ```
 
-同一应用共享一个 Agent 实例，按 `sessionId` 继续对话。一次任务最多请求模型 8 次，最后一次只接受最终回答。每个工具调用按编号接收一个结果，工具报错也会交给模型。任务成功时一起保存记忆和问答。已完成的文件或远程操作不会随数据库事务回滚。
+同一应用共享一个 Agent 实例，按 `sessionId` 继续对话。一次任务最多进行 8 个模型轮次，最后一轮只接受最终回答。同一轮可以有多次请求尝试。每个工具调用按编号接收一个结果，明确的工具失败也会交给模型。任务成功时一起保存记忆和问答。已完成的文件或远程操作不会随数据库事务回滚。
 
 自定义工具通过 `Tool.Definition()` 提供名称、用途和参数结构，通过 `Execute(argumentsJson)` 返回文本。可向模型反馈的参数或操作错误请抛出 `ToolFailure`。其他程序异常将终止任务。
 
@@ -82,18 +82,18 @@ Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/age
 
 ### 核实结果不明的操作
 
-当写文件或远端调用失去响应时，任务可能停在 `UNKNOWN`。同会话后续任务等待，重启也不会自动重放。管理员查证后用管理密钥作为 `X-API-Key`，向 `POST /agent/tasks/{taskId}/resolve` 发送下面三种 JSON 之一。
+当写文件或远端调用失去响应时，任务可能停在 `UNKNOWN`。同会话后续任务等待，重启也不会自动重放。先从步骤接口读取当前 UNKNOWN 步骤的 `operationId` 和 `attemptNo`，替换下列示例中的值。旧尝试的决定会返回 409。管理员查证后用管理密钥作为 `X-API-Key`，向 `POST /agent/tasks/{taskId}/resolve` 发送下面三种 JSON 之一。
 
 ```json
-{"decision":"CONFIRM","reason":"已在远端核对","result":"远端已写入"}
+{"operationId":"实际操作编号","attemptNo":1,"decision":"CONFIRM","reason":"已在远端核对","result":"远端已写入"}
 ```
 
 ```json
-{"decision":"RETRY","reason":"已经核实原操作未执行","notExecuted":true,"executionStopped":true,"safeToRetry":true}
+{"operationId":"实际操作编号","attemptNo":1,"decision":"RETRY","reason":"已经核实原操作未执行","notExecuted":true,"executionStopped":true,"safeToRetry":true}
 ```
 
 ```json
-{"decision":"TERMINATE","reason":"不再继续本任务"}
+{"operationId":"实际操作编号","attemptNo":1,"decision":"TERMINATE","reason":"不再继续本任务"}
 ```
 
 补录后模型会收到原调用编号对应的结果。批准重试会沿用原操作编号。终止释放队首，已经发生的写入不会撤销。步骤记录保留处理决定、时间和原因。请求正文、工具参数、技能、记忆等保存在数据库中，应限制访问和备份权限。

@@ -61,6 +61,7 @@ class AgentHttpTest implements HttpHandler {
     private volatile boolean changeSchema;
     private volatile String remoteArguments;
     private volatile boolean loseRemoteReply;
+    private volatile boolean dropBeforeWrite;
     private final java.util.concurrent.atomic.AtomicInteger writes = new java.util.concurrent.atomic.AtomicInteger();
     private volatile int released;
     private volatile boolean failDiscovery;
@@ -626,6 +627,9 @@ class AgentHttpTest implements HttpHandler {
             case "tools/call":
                 remoteName = request.path("params").path("name").stringValue();
                 remoteArguments = request.path("params").path("arguments").toString();
+                if (dropBeforeWrite) {
+                    return;
+                }
                 writes.incrementAndGet();
                 if (loseRemoteReply) {
                     return;
@@ -721,7 +725,7 @@ class AgentHttpTest implements HttpHandler {
                 """;
         JsonNode task = Api("run", "caller", "write", Body(sessionId, "写入"), 202);
         assertEquals("UNKNOWN", task.path("status").stringValue());
-        assertEquals(1, writes.get());
+        assertEquals(dropBeforeWrite ? 0 : 1, writes.get());
         assertEquals(1, requests.get());
         assertEquals(2, Steps(task).size());
         return task;
@@ -881,6 +885,7 @@ class AgentHttpTest implements HttpHandler {
         String confirmation = """
                 {"decision":"CONFIRM","reason":"远端确认已完成","result":"已核对"}
                 """;
+        confirmation = ForAttempt(task, confirmation);
         Api(path, "caller", null, confirmation, 401);
         Api(path, null, null, confirmation, 401);
         Api(path, "invalid", null, confirmation, 401);
@@ -903,13 +908,16 @@ class AgentHttpTest implements HttpHandler {
     /** 管理员核实未执行且已停止后才可复用原操作编号重试。 */
     @Test
     void AllowsOnlyConfirmedSafeRetry() throws Exception {
+        dropBeforeWrite = true;
         JsonNode task = LoseWrite();
         String path = "tasks/" + task.get("taskId").stringValue() + "/resolve";
         String retry = """
                 {"decision":"RETRY","reason":"已核对原执行","notExecuted":true,"executionStopped":true,"safeToRetry":true}
                 """;
+        retry = ForAttempt(task, retry);
         Api(path, "manager", null, retry.replace("true", "false"), 400);
         Await(task, "UNKNOWN");
+        dropBeforeWrite = false;
         loseRemoteReply = false;
         Api(path, "manager", null, retry, 200);
         Await(task, "SUCCEEDED");
@@ -917,7 +925,7 @@ class AgentHttpTest implements HttpHandler {
         assertEquals("RETRY", steps.get(1).get("decision").stringValue());
         assertEquals(steps.get(1).get("operationId"), steps.get(2).get("operationId"));
         assertEquals(2, steps.get(2).get("attemptNo").intValue());
-        assertEquals(2, writes.get());
+        assertEquals(1, writes.get());
     }
 
     /** 针对指定 path 并发提交管理员的核实结论 body。 */
@@ -933,12 +941,14 @@ class AgentHttpTest implements HttpHandler {
     void CommitsOneResolution() throws Exception {
         JsonNode task = LoseWrite();
         String path = "tasks/" + task.get("taskId").stringValue() + "/resolve";
-        var confirm = Decide(path, """
+        String positive = ForAttempt(task, """
                 {"decision":"CONFIRM","reason":"已核对","result":"完成"}
                 """);
-        var terminate = Decide(path, """
+        String negative = ForAttempt(task, """
                 {"decision":"TERMINATE","reason":"停止"}
                 """);
+        var confirm = Decide(path, positive);
+        var terminate = Decide(path, negative);
         boolean confirmed = confirm.get().statusCode() == 200;
         assertEquals(confirmed ? 409 : 200, terminate.get().statusCode());
         assertEquals(confirmed ? 200 : 409, confirm.get().statusCode());
@@ -958,6 +968,7 @@ class AgentHttpTest implements HttpHandler {
                 {"decision":"TERMINATE","reason":"主动终止"}
                 """;
         var jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+        terminate = ForAttempt(task, terminate);
         String trigger = "resolve_" + sessionId.replace("-", "");
         jdbc.execute("CREATE TRIGGER " + trigger + " BEFORE UPDATE ON agent_session_queue FOR EACH ROW "
                 + "BEGIN IF OLD.session_id='" + sessionId + "' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test'; END IF; END");
@@ -1067,5 +1078,32 @@ class AgentHttpTest implements HttpHandler {
         release.countDown();
         Await(task, "SUCCEEDED");
         assertEquals(1, requests.get());
+    }
+
+    /** 将处理内容 body 与管理员实际查看的 task 当前步骤及尝试进行绑定。 */
+    private String ForAttempt(JsonNode task, String body) throws Exception {
+        JsonNode steps = Steps(task);
+        JsonNode current = steps.get(steps.size() - 1);
+        ObjectNode request = (ObjectNode) mapper.readTree(body);
+        request.set("operationId", current.get("operationId"));
+        request.set("attemptNo", current.get("attemptNo"));
+        return request.toString();
+    }
+
+    /** 重试后若再次失去响应，旧核实请求不能替新的尝试作决定。 */
+    @Test
+    void RejectsStaleResolutionAfterAnotherLostReply() throws Exception {
+        dropBeforeWrite = true;
+        JsonNode task = LoseWrite();
+        String path = "tasks/" + task.get("taskId").stringValue() + "/resolve";
+        String retry = ForAttempt(task, """
+                {"decision":"RETRY","reason":"已核对","notExecuted":true,"executionStopped":true,"safeToRetry":true}
+                """);
+        dropBeforeWrite = false;
+        Api(path, "manager", null, retry, 200);
+        Await(task, "UNKNOWN");
+        Api(path, "manager", null, retry, 409);
+        assertEquals(1, writes.get());
+        assertEquals(2, Steps(task).get(2).get("attemptNo").intValue());
     }
 }
