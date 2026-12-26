@@ -12,7 +12,7 @@ import java.util.UUID;
 @Repository
 public class TaskRepository {
     private static final String selectTask = """
-            SELECT task_id, session_id, sequence_no, status, phase, request_json, result_json, error_message
+            SELECT task_id, session_id, sequence_no, status, phase, request_json, result_json, error_message, failure_kind
             FROM agent_task
             """;
     private final JdbcClient jdbc;
@@ -117,10 +117,10 @@ public class TaskRepository {
 
     /** 将仍在执行的 task 标为明确失败，保存公开原因 reason 并放行下一项。 */
     @Transactional
-    public void Fail(TaskRecord task, String reason) {
+    public void Fail(TaskRecord task, String kind, String reason) {
         if (IsHead(task.sessionId(), task.taskId()) && jdbc.sql("""
-                UPDATE agent_task SET status='FAILED', error_message=? WHERE task_id=? AND status='RUNNING'
-                """).params(reason, task.taskId()).update() == 1) {
+                UPDATE agent_task SET status='FAILED', failure_kind=?, error_message=? WHERE task_id=? AND status='RUNNING'
+                """).params(kind, reason, task.taskId()).update() == 1) {
             Advance(task);
         }
     }

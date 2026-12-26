@@ -67,7 +67,7 @@ class AgentHttpTest implements HttpHandler {
     private void StartApplication() {
         String base = "http://127.0.0.1:" + upstream.getAddress().getPort();
         application = SpringApplication.run(MiniAgentHarnessApplication.class,
-                "--agent.scheduling=" + scheduling, "--agent.scan-ms=50",
+                "--agent.wait-ms=900", "--agent.scheduling=" + scheduling, "--agent.scan-ms=50",
                 "--server.port=0", "--agent.api-key=caller", "--agent.admin-key=manager", "--spring.datasource.url=" + System.getenv("AGENT_TEST_DB_URL"),
                 "--agent.workspace=" + workspace, "--agent.model.url=" + base + "/chat",
                 "--agent.model.name=local", "--agent.model.api-key=local", "--agent.mcp-url=" + base + "/mcp");
@@ -91,7 +91,7 @@ class AgentHttpTest implements HttpHandler {
         if (skill != null) {
             body.put("skill", skill);
         }
-        HttpRequest request = HttpRequest.newBuilder(endpoint).header("Content-Type", "application/json")
+        HttpRequest request = HttpRequest.newBuilder(endpoint).header("X-API-Key", "caller").header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body.toString())).build();
         HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
         assertEquals(status, response.statusCode(), response.body());
@@ -355,6 +355,29 @@ class AgentHttpTest implements HttpHandler {
         Await(next, "SUCCEEDED");
         assertEquals("FAILED", Api("tasks", "caller", "fail", body, 200).path("status").stringValue());
         assertEquals(2, requests.get());
+    }
+
+    /** 同步请求超时以后异步查询仍指向同一任务，只发生一次外部请求。 */
+    @Test
+    void SharesQueueAcrossSubmissionModes() throws Exception {
+        pauseMessage = "等待";
+        String body = Body(sessionId, pauseMessage);
+        Api("run", null, null, body, 401);
+        var sync = StartRequest("run", "same", body);
+        assertTrue(paused.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        JsonNode async = Api("tasks", "caller", "same", body, 202);
+        assertEquals(202, sync.get().statusCode());
+        JsonNode timeout = mapper.readTree(sync.get().body());
+        assertEquals(async.get("taskId"), timeout.get("taskId"));
+        assertNotEquals(async.get("traceId"), timeout.get("traceId"));
+        assertEquals(async.get("taskId"), Api("tasks", "caller", "same", body, 202).get("taskId"));
+        Api("run", "caller", "same", Body(sessionId, "改动"), 409);
+        release.countDown();
+        Await(async, "SUCCEEDED");
+        assertEquals("收到", Api("run", "caller", "same", body, 200).path("reply").stringValue());
+        assertEquals(1, requests.get());
+        assertEquals(2, Api("run", "caller", null, body, 200).path("sequenceNo").longValue());
+        assertEquals(3, Api("run", "caller", null, body, 200).path("sequenceNo").longValue());
     }
 
     /** 按 exchange 的路径模拟模型或 MCP，整个测试不使用远程连接。 */

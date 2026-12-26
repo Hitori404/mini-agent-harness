@@ -46,6 +46,8 @@ $env:AGENT_DB_USERNAME = Read-Host 'MySQL 用户名'
 $env:AGENT_DB_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host 'MySQL 密码' -AsSecureString)).Password
 $env:AGENT_MODEL_URL = Read-Host '模型完整 URL'
 $env:AGENT_MODEL_NAME = Read-Host '模型名'
+$env:AGENT_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host '普通调用密钥' -AsSecureString)).Password
+$env:AGENT_ADMIN_KEY = [System.Net.NetworkCredential]::new('', (Read-Host '不同的管理密钥' -AsSecureString)).Password
 $env:AGENT_MODEL_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host '模型密钥' -AsSecureString)).Password
 .\mvnw.cmd package
 java -jar target/mini-agent-harness-0.0.1-SNAPSHOT.jar
@@ -54,14 +56,25 @@ java -jar target/mini-agent-harness-0.0.1-SNAPSHOT.jar
 在另一个终端调用本机服务。
 
 ```powershell
+$key = [System.Net.NetworkCredential]::new('', (Read-Host '普通调用密钥' -AsSecureString)).Password
+$headers = @{'X-API-Key'=$key; 'Idempotency-Key'=[guid]::NewGuid().ToString()}
 $body = @{sessionId='study'; message='请调用时间工具告诉我现在几点'} | ConvertTo-Json
-Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8080/agent/run' -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($body))
+Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/agent/run' -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($body))
 ```
 
 - 可用 `AGENT_MCP_URL` 配置一个 HTTP MCP 服务。留空时仅启用内置时间、读文件和写文件工具。
 - `AGENT_WORKSPACE` 默认是 `./.mini-agent/workspace`。可选的 `skill` 请求字段指定共享的 `skills/<skill>/SKILL.md`。会话文件分目录存放。
 - `AGENT_CONTEXT_TOKENS` 默认 8192。按每百万 Token 设置 `AGENT_INPUT_PRICE` 和 `AGENT_OUTPUT_PRICE`，缺少任一单价时费用返回 `null`。
 - 服务默认只监听本机。`sessionId` 区分大小写，同一标识可继续对话。原 H2 文件不会自动导入 MySQL。
+
+## 持久化任务
+
+同一数据库只运行一个应用进程。启动时保留原会话和问答。普通接口使用 `X-API-Key`，管理密钥必须与普通密钥不同。普通密钥是共享凭据，知道其他会话编号的持钥者也可以访问该会话。
+
+- `POST /agent/run` 允许省略幂等键，每次省略都会创建任务。正常完成返回原有回答和用量，首次等待中遇到参数或上游错误仍返回 400 或 502。
+- `POST /agent/tasks` 接收相同正文，必须提供 `Idempotency-Key`。首次受理返回 202。两种入口在同一会话内共享幂等键，重复提交已结束的任务返回 200，改变消息或技能返回 409。键限 1 至 128 个可见 ASCII 字符。
+- 同步等待到期或进入 UNKNOWN 返回 202。用 `GET /agent/tasks/{taskId}` 查看状态。每次请求分配独立的 `traceId`，任务编号和会话内序号保持不变。
+- `AGENT_WAIT_MS` 默认 120000 毫秒，`AGENT_SCAN_MS` 默认 1000 毫秒。等待结束不影响后台任务。
 
 ## 验证
 

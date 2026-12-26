@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS agent_task (
     next_retry_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     turn_id BIGINT UNIQUE,
     error_message VARCHAR(256),
+    failure_kind VARCHAR(24),
     created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
     UNIQUE KEY task_idempotency (session_id, idempotency_key),

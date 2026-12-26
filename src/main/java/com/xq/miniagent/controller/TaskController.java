@@ -26,10 +26,14 @@ public class TaskController {
     private final ObjectMapper mapper;
     private final String apiKey;
     private final String adminKey;
+    private final long waitMillis;
+    private static final org.slf4j.Logger logger = org.slf4j.LoggerFactory.getLogger(TaskController.class);
 
     /** 注入任务存储 tasks、响应转换器 mapper 及分离的普通密钥 apiKey 和管理密钥 adminKey。 */
     public TaskController(TaskRepository tasks, ObjectMapper mapper,
-                          @Value("${agent.api-key}") String apiKey, @Value("${agent.admin-key}") String adminKey) {
+                          @Value("${agent.api-key}") String apiKey, @Value("${agent.admin-key}") String adminKey,
+                          @Value("${agent.wait-ms:120000}") long waitMillis) {
+        this.waitMillis = waitMillis;
         this.tasks = tasks;
         this.mapper = mapper;
         this.apiKey = apiKey;
@@ -45,7 +49,7 @@ public class TaskController {
         if (key == null) {
             throw new IllegalArgumentException("异步请求需要 Idempotency-Key。");
         }
-        TaskRecord task = tasks.Submit(request, key);
+        TaskRecord task = Accept(request, key);
         return ResponseEntity.status(task.Terminal() ? 200 : 202).body(View(task));
     }
 
@@ -97,5 +101,43 @@ public class TaskController {
             error = exception.getMessage();
         }
         return ResponseEntity.status(status).body(mapper.createObjectNode().put("traceId", traceId).put("error", error));
+    }
+
+    /** 接收 request 和可选 key，记录本次请求编号到稳定任务编号的对应关系。 */
+    private TaskRecord Accept(AgentRequest request, String key) {
+        TaskRecord task = tasks.Submit(request, key);
+        logger.info("traceId={} taskId={} status={}", traceId, task.taskId(), task.status());
+        return task;
+    }
+
+    /** 校验 credential 后按可选 key 提交 request，在受理事务外等待，超时只结束等待。 */
+    @PostMapping("/run")
+    public ResponseEntity<?> Run(@RequestHeader(value = "X-API-Key", defaultValue = "") String credential,
+                                 @RequestHeader(value = "Idempotency-Key", required = false) String key,
+                                 @RequestBody AgentRequest request) {
+        Authorize(credential, apiKey);
+        TaskRecord task = Accept(request, key);
+        boolean alreadyEnded = task.Terminal();
+        long start = System.nanoTime();
+        long budget = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(waitMillis);
+        // 轮询之间不持有数据库连接。人工核实状态立即结束同步等待。
+        while (!task.Terminal() && !"UNKNOWN".equals(task.status())) {
+            long remaining = budget - (System.nanoTime() - start);
+            if (remaining <= 0) {
+                break;
+            }
+            try {
+                java.util.concurrent.TimeUnit.NANOSECONDS.sleep(Math.min(remaining, 50_000_000L));
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            task = tasks.Get(task.taskId());
+        }
+        int code = task.Terminal() ? 200 : 202;
+        if (!alreadyEnded && "FAILED".equals(task.status())) {
+            code = "INVALID".equals(task.failureKind()) ? 400 : 502;
+        }
+        return ResponseEntity.status(code).body(View(task));
     }
 }

@@ -72,10 +72,10 @@ public class TaskScheduler {
                     AgentRequest request = mapper.readValue(task.requestJson(), AgentRequest.class);
                     state = agent.Resume(request, taskId, null);
                 } catch (IllegalArgumentException exception) {
-                    tasks.Fail(task, "任务参数或技能无效。");
+                    tasks.Fail(task, "INVALID", "任务参数或技能无效。");
                     return;
                 } catch (IllegalStateException exception) {
-                    tasks.Fail(task, "模型或工具服务异常。");
+                    tasks.Fail(task, "UPSTREAM", "模型或工具服务异常。");
                     return;
                 }
                 completion.Complete(task, state);
