@@ -30,6 +30,24 @@ AgentResult result = agent.Run(request, UUID.randomUUID().toString());
 
 自定义工具通过 `Tool.Definition()` 提供名称、用途和参数结构，通过 `Execute(argumentsJson)` 返回文本。可向模型反馈的参数或操作错误请抛出 `ToolFailure`。其他程序异常将终止任务。
 
+## 单独执行一项任务
+
+同一 JAR 加上 `--executor` 后从标准输入接收一个 UTF-8 JSON 对象，读到 EOF 后运行，标准输出只写一个 JSON 对象。此入口供可信启动程序使用，不启动 Spring、HTTP 服务、调度器或数据库连接。它在当前进程权限下运行，本身不提供虚拟机隔离。
+
+在 PowerShell 中把模型地址指向无密钥的测试服务或已授权代理。执行器忽略应用的模型密钥和工作区配置，启动者应只向进程提供本次任务所需的环境变量。
+
+```powershell
+$env:EXECUTOR_MODEL_URL = Read-Host '模型测试服务完整 URL'
+$env:EXECUTOR_MODEL_NAME = 'script'
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+'{"taskId":"task-1","traceId":"req-1","request":{"sessionId":"demo","message":"现在几点？"},"tools":["current_time"]}' | java -jar target/mini-agent-harness-0.0.1-SNAPSHOT.jar --executor
+```
+
+- `taskId`、`traceId`、`request` 必填。可提供 `options`（含 `contextTokens` 和可选单价）、`memory` 和 `recent`（已按顺序筛选的未压缩问答）。指定 `request.skill` 时一同传入 `skillText` 正文，最多 16 KiB。
+- 未指定工具时没有可用工具。本地 `tools` 只支持 `current_time`。需要远端工具时设置 `EXECUTOR_MCP_URL`，用 `mcpTools` 明确列出获准的远端原名，例如 `["note.read"]`。缺失或重名时中止。
+- 退出码 0 时 `phase` 为 `FINISH`，`result` 包含回答、步骤和用量，`memory` 是待提交记忆。执行器不写问答。失败退出码为 1，返回错误类型、阶段及已有的步骤位置。外部操作可能已生效，不能依据退出码直接重放。
+- [ExecutorTask](src/main/java/com/xq/miniagent/executor/ExecutorTask.java) 可用调用方持有的 `CheckpointStore` 继续同一任务。命令行模式的检查点仅保存在本次进程内。独立验证见 [ExecutorTest](src/test/java/com/xq/miniagent/ExecutorTest.java)。
+
 ## 启动示例
 
 准备 MySQL 8.0.19 或更新版本。首次使用先在 MySQL 创建数据库。应用启动时执行[建表脚本](src/main/resources/schema.sql)，连接账户需有建表、外键、查询、插入和更新权限。

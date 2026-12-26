@@ -36,6 +36,11 @@ public class OpenAiChatModel implements ChatModel {
     private final String apiKey;
     private final HttpClient httpClient;
 
+    /** 连接由启动者指定的无密钥测试服务或代理，地址 modelUrl 和模型 modelName 均不取自任务正文。 */
+    public static OpenAiChatModel ForExecutor(ObjectMapper mapper, String modelUrl, String modelName) {
+        return new OpenAiChatModel(mapper, modelUrl, modelName, null);
+    }
+
     /**
      * 保存模型配置并创建可复用的 HTTP 客户端。
      *
@@ -66,7 +71,7 @@ public class OpenAiChatModel implements ChatModel {
      */
     @Override
     public ModelReply Chat(List<ChatMessage> messages, List<ToolDefinition> tools) {
-        if (modelUrl.isBlank() || modelName.isBlank() || apiKey.isBlank()) {
+        if (modelUrl.isBlank() || modelName.isBlank() || (apiKey != null && apiKey.isBlank())) {
             throw new IllegalStateException("请配置 AGENT_MODEL_URL、AGENT_MODEL_NAME 和 AGENT_MODEL_API_KEY。");
         }
 
@@ -150,12 +155,13 @@ public class OpenAiChatModel implements ChatModel {
      */
     private String Send(String requestJson) {
         try {
-            HttpRequest request = HttpRequest.newBuilder(URI.create(modelUrl))
+            HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(modelUrl))
                     .timeout(Duration.ofSeconds(60))
-                    .header("Content-Type", "application/json")
-                    .header("Authorization", "Bearer " + apiKey)
-                    .POST(HttpRequest.BodyPublishers.ofString(requestJson))
-                    .build();
+                    .header("Content-Type", "application/json");
+            if (apiKey != null) {
+                builder.header("Authorization", "Bearer " + apiKey);
+            }
+            HttpRequest request = builder.POST(HttpRequest.BodyPublishers.ofString(requestJson)).build();
             HttpResponse<String> response = httpClient.send(request,
                     HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             int status = response.statusCode();

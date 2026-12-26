@@ -263,6 +263,34 @@ class AgentRunTest {
         assertEquals(1, store.turns.size());
     }
 
+    /** 独立执行器中断后复用前两项工具结果，累计用量与调用编号都保持原值。 */
+    @Test
+    void ResumesSingleTaskFromMemory() {
+        AgentRequest request = new AgentRequest("study", "继续", null);
+        var task = new com.xq.miniagent.executor.ExecutorTask("one", "trace", request, null, null, null,
+                null, java.util.Set.of("current_time"), null);
+        var mapper = new tools.jackson.databind.ObjectMapper();
+        List<ToolCall> calls = List.of(new ToolCall("a", "current_time", "{}"),
+                new ToolCall("b", "current_time", "{}"), new ToolCall("c", "current_time", "{}"));
+        model.replies.add(new ModelReply(new ChatMessage("assistant", null, calls, null), 12, 2, false));
+        model.replies.add(new ModelReply(ChatMessage.Text("assistant", "结束"), 15, 1, false));
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        try {
+            task.Execute(model, "", mapper, checkpoint);
+            fail("应在第二个工具结果后中断");
+        } catch (InterruptedRun expected) {
+            assertEquals(4, checkpoint.saved.step());
+        }
+        var before = checkpoint.saved.context().current();
+        RunState finished = task.Execute(model, "", mapper, checkpoint);
+        assertEquals(27, finished.inputTokens());
+        assertEquals(3, finished.outputTokens());
+        assertEquals(before.get(before.size() - 2), model.input.get(model.input.size() - 3));
+        assertEquals(before.getLast(), model.input.get(model.input.size() - 2));
+        assertEquals("c", model.input.getLast().toolCallId());
+        assertEquals(finished, task.Execute(model, "", mapper, checkpoint));
+    }
+
     /** 在指定步骤模拟进程中断。 */
     private static final class InterruptedRun extends RuntimeException {
     }
