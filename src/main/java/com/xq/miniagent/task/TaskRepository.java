@@ -124,4 +124,13 @@ public class TaskRepository {
             Advance(task);
         }
     }
+
+    /** 返回 session 中序号严格大于 after 的至多 limit 项，包含没有问答的任务。 */
+    public java.util.List<TaskRecord> History(String session, long after, int limit) {
+        if (after < 0 || limit < 1 || limit > 100) {
+            throw new IllegalArgumentException("分页范围无效。");
+        }
+        return jdbc.sql(selectTask + " WHERE session_id=? AND sequence_no>? ORDER BY sequence_no LIMIT ?")
+                .params(session, after, limit).query(TaskRecord.class).list();
+    }
 }

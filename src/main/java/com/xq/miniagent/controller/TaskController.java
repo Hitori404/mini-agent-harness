@@ -140,4 +140,19 @@ public class TaskController {
         }
         return ResponseEntity.status(code).body(View(task));
     }
+
+    /** 用 credential 验证查询，按 sessionId 和上一页末序号 after 返回最多 limit 项。 */
+    @GetMapping("/sessions/{sessionId}/tasks")
+    public ObjectNode History(@RequestHeader(value = "X-API-Key", defaultValue = "") String credential,
+                              @PathVariable String sessionId, @RequestParam(defaultValue = "0") long after,
+                              @RequestParam(defaultValue = "20") int limit) {
+        Authorize(credential, apiKey);
+        ObjectNode page = mapper.createObjectNode().put("traceId", traceId);
+        var items = page.putArray("tasks");
+        // 使用单项查询的同一份公开视图，隐藏内部请求和检查点。
+        for (TaskRecord task : tasks.History(sessionId, after, limit)) {
+            items.add(View(task));
+        }
+        return page;
+    }
 }

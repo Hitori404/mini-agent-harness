@@ -380,6 +380,31 @@ class AgentHttpTest implements HttpHandler {
         assertEquals(3, Api("run", "caller", null, body, 200).path("sequenceNo").longValue());
     }
 
+    /** 跨多页读取会话任务，重复受理和大小写不同的会话均不影响本会话序号。 */
+    @Test
+    void PagesHistoryBySequence() throws Exception {
+        String path = "sessions/" + sessionId + "/tasks?limit=2";
+        Api(path, "bad", null, null, 401);
+        assertTrue(Api(path, "caller", null, null, 200).path("tasks").isEmpty());
+        String body = Body(sessionId, "历史");
+        JsonNode first = Api("tasks", "caller", "a", body, 202);
+        JsonNode second = Api("tasks", "caller", "b", body, 202);
+        JsonNode third = Api("tasks", "caller", "c", body, 202);
+        JsonNode other = Api("tasks", "caller", "a", Body(sessionId.toLowerCase(), "历史"), 202);
+        Await(other, "SUCCEEDED");
+        Await(third, "SUCCEEDED");
+        Api("tasks", "caller", "b", body, 200);
+        JsonNode page = Api(path, "caller", null, null, 200).get("tasks");
+        assertEquals(2, page.size());
+        assertEquals(first.get("taskId"), page.get(0).get("taskId"));
+        assertEquals(second.get("taskId"), page.get(1).get("taskId"));
+        JsonNode tail = Api(path + "&after=2", "caller", null, null, 200).get("tasks");
+        assertEquals(1, tail.size());
+        assertEquals(third.get("taskId"), tail.get(0).get("taskId"));
+        assertEquals("SUCCEEDED", tail.get(0).get("status").stringValue());
+        assertTrue(Api(path + "&after=3", "caller", null, null, 200).get("tasks").isEmpty());
+    }
+
     /** 按 exchange 的路径模拟模型或 MCP，整个测试不使用远程连接。 */
     @Override
     public void handle(HttpExchange exchange) throws IOException {

@@ -76,6 +76,8 @@ Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/age
 - 同步等待到期或进入 UNKNOWN 返回 202。用 `GET /agent/tasks/{taskId}` 查看状态。每次请求分配独立的 `traceId`，任务编号和会话内序号保持不变。
 - `AGENT_WAIT_MS` 默认 120000 毫秒，`AGENT_SCAN_MS` 默认 1000 毫秒。等待结束不影响后台任务。
 
+- `GET /agent/sessions/{sessionId}/tasks?after=0&limit=20` 按受理序号升序返回 `tasks`。下一页把 after 换成末项的 sequenceNo，limit 范围 1 至 100。
+
 ## 验证
 
 `.\mvnw.cmd test` 默认运行核心库测试和 Spring 组装检查。如需运行真实 HTTP 和 MySQL 联调，在同一 MySQL 实例另建专用库并显式设置测试地址。测试沿用上面的用户名和密码，使用本机模拟的模型和 MCP 服务。测试会向测试库写入随机会话。
