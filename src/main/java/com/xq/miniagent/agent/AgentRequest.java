@@ -8,4 +8,14 @@ package com.xq.miniagent.agent;
  * @param skill 本次要加载的技能目录名，可省略
  */
 public record AgentRequest(String sessionId, String message, String skill) {
+
+    /** 在执行或受理前检查会话标识和消息。 */
+    public void Validate() {
+        if (sessionId == null || !sessionId.matches("[A-Za-z0-9_-]{1,64}")) {
+            throw new IllegalArgumentException("sessionId 需为 1 至 64 位字母、数字、下划线或连字符。");
+        }
+        if (message == null || message.isBlank()) {
+            throw new IllegalArgumentException("message 不能为空。");
+        }
+    }
 }

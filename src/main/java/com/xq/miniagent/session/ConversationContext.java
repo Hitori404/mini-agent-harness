@@ -44,6 +44,23 @@ public class ConversationContext {
         current.add(ChatMessage.Text("user", message));
     }
 
+    /** 从 snapshot 恢复对话，沿用当时的技能正文和记忆，不重新解释用户请求。 */
+    public ConversationContext(ContextSnapshot snapshot) {
+        summary = snapshot.memory().summary();
+        longMemory = snapshot.memory().longMemory();
+        compressedThrough = snapshot.memory().compressedThrough();
+        recent = new ArrayList<>(snapshot.recent());
+        current.addAll(snapshot.current());
+        skill = snapshot.skill();
+        contextTokens = snapshot.contextTokens();
+    }
+
+    /** 返回当前已压缩的对话、记忆变更和预算。 */
+    public ContextSnapshot Snapshot() {
+        return new ContextSnapshot(Memory(), recent, current, skill, contextTokens);
+    }
+
+
     /**
      * 只把用户通过“记住：”或“记住:”明确指定的文本加入长期记忆。
      *

@@ -195,6 +195,93 @@ class AgentRunTest {
         assertEquals(1, resources.closed);
     }
 
+    /** 两项结果已落盘后换执行器，只运行第三项。最终检查点可以反复取回且不提交问答。 */
+    @Test
+    void ResumesBetweenToolCallsAndReturnsAnUncommittedTurn() {
+        EchoTool tool = new EchoTool();
+        resources.tools = List.of(tool);
+        List<ToolCall> calls = List.of(new ToolCall("a", "echo", "1"),
+                new ToolCall("b", "echo", "2"), new ToolCall("c", "echo", "3"));
+        model.replies.add(new ModelReply(new ChatMessage("assistant", null, calls, null), 24, 5, true));
+        model.replies.add(new ModelReply(ChatMessage.Text("assistant", "完成"), 16, 3, false));
+        AgentRequest request = new AgentRequest("study", "记住：任务", null);
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        AgentOptions options = new AgentOptions(2048, null, null);
+        try {
+            new ReActAgent(model, store, resources, options).Resume(request, "task", checkpoint);
+            fail("应暂停在第二个工具之后");
+        } catch (InterruptedRun expected) {
+            assertEquals(2, tool.executed);
+            assertEquals(1, resources.closed);
+        }
+        ReActAgent replacement = new ReActAgent(model, store, resources, options);
+        RunState state = replacement.Resume(request, "task", checkpoint);
+        assertEquals("完成", state.Result().reply());
+        assertEquals("任务", state.context().memory().longMemory());
+        assertEquals(40, state.Result().inputTokens());
+        assertEquals(8, state.Result().outputTokens());
+        assertTrue(state.Result().estimated());
+        assertEquals(List.of(ChatMessage.ToolOutput("a", "1"), ChatMessage.ToolOutput("b", "2"),
+                ChatMessage.ToolOutput("c", "3")), model.input.subList(model.input.size() - 3, model.input.size()));
+        assertEquals(state, replacement.Resume(request, "task", checkpoint));
+        assertEquals(3, tool.executed);
+        assertEquals(2, resources.closed);
+        assertTrue(store.turns.isEmpty());
+    }
+
+    /** 同一脚本跑到第八轮，比较中断和连续运行的完整返回值与最后输入。 */
+    @Test
+    void PreservesFinalRoundLimitAcrossRestarts() {
+        resources.tools = List.of(new EchoTool());
+        List<ModelReply> script = new ArrayList<>();
+        // 每轮复用同一个编号，参数按轮次变化。
+        for (int round = 1; round <= 7; round++) {
+            ToolCall call = new ToolCall("a", "echo", Integer.toString(round));
+            script.add(new ModelReply(new ChatMessage("assistant", null, List.of(call), null), 12, 3, false));
+        }
+        script.add(new ModelReply(ChatMessage.Text("assistant", "完成"), 9, 1, true));
+        AgentRequest request = new AgentRequest("study", "执行", null);
+        AgentOptions options = new AgentOptions(8192, BigDecimal.ONE, BigDecimal.TEN);
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        model.replies.addAll(script);
+        try {
+            new ReActAgent(model, store, resources, options).Resume(request, "limit", checkpoint);
+            fail("应暂停");
+        } catch (InterruptedRun expected) {
+            assertEquals(6, model.replies.size());
+        }
+        ReActAgent replacement = new ReActAgent(model, store, resources, options);
+        AgentResult resumed = replacement.Resume(request, "limit", checkpoint).Result();
+        assertTrue(model.available.isEmpty());
+        List<ChatMessage> resumedInput = model.input;
+        model.replies.addAll(script);
+        assertEquals(resumed, replacement.Run(request, "limit"));
+        assertEquals(resumedInput, model.input);
+        assertEquals(1, store.turns.size());
+    }
+
+    /** 在指定步骤模拟进程中断。 */
+    private static final class InterruptedRun extends RuntimeException {
+    }
+
+    /** 保存最新现场，第三步结束时中断一次。 */
+    private static final class MemoryCheckpoint implements CheckpointStore {
+        RunState saved;
+
+        /** 返回上一次已提交的现场。 */
+        public RunState Load() {
+            return saved;
+        }
+
+        /** 保存 state 并模拟应用在第三步后退出。 */
+        public void Save(RunState state) {
+            saved = state;
+            if (state.step() == 4 && !state.started()) {
+                throw new InterruptedRun();
+            }
+        }
+    }
+
     /** 测试中由调用者登记的工具，模拟成功、参数错误和内部错误。 */
     private static final class EchoTool implements Tool {
         int executed;

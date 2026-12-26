@@ -1,0 +1,110 @@
+package com.xq.miniagent.agent;
+
+import com.xq.miniagent.model.ChatMessage;
+import com.xq.miniagent.model.ModelReply;
+import com.xq.miniagent.session.CompletedTurn;
+import com.xq.miniagent.session.ContextSnapshot;
+import com.xq.miniagent.session.ConversationContext;
+import com.xq.miniagent.tool.ToolCall;
+import com.xq.miniagent.tool.ToolDefinition;
+import com.xq.miniagent.tool.ToolResult;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * 任务的不可变执行现场。step 从 1 开始，started 表示已经登记当前调用，尚无结果。
+ * context 保留可继续压缩的历史和消息，input 保存实际模型输入。reply 与 nextTool 确定待执行调用。
+ * steps 记录已完成的操作，inputTokens、outputTokens 和 estimated 仅累计已收到的回复。
+ */
+public record RunState(String taskId, AgentRequest request, AgentOptions options, Phase phase,
+                       int round, int step, boolean started, ContextSnapshot context,
+                       List<ChatMessage> input, List<ToolDefinition> definitions, ModelReply reply,
+                       int nextTool, ToolResult toolResult, List<String> steps,
+                       long inputTokens, long outputTokens, boolean estimated) {
+
+    /** 准备资源之后可暂停的三个位置。 */
+    public enum Phase { CALL_MODEL, EXECUTE_TOOL, FINISH }
+
+    /** 固定消息、工具目录及步骤顺序。 */
+    public RunState {
+        input = List.copyOf(input);
+        definitions = List.copyOf(definitions);
+        steps = List.copyOf(steps);
+    }
+
+    /** 用请求 request、任务 taskId、配置 options、初始现场 context 和工具 definitions 建立第一轮。 */
+    static RunState Initial(AgentRequest request, String taskId, AgentOptions options,
+                            ContextSnapshot context, List<ToolDefinition> definitions) {
+        return new RunState(taskId, request, options, Phase.CALL_MODEL, 1, 1, false, context,
+                List.of(), definitions, null, 0, null, List.of(), 0, 0, false);
+    }
+
+    /** 返回本轮可见定义。最后一轮只接受文本。 */
+    public List<ToolDefinition> AvailableTools() {
+        return round == 8 ? List.of() : definitions;
+    }
+
+    /** 返回本轮下一个待调用的工具。 */
+    public ToolCall Call() {
+        return reply.message().toolCalls().get(nextTool);
+    }
+
+    /** 保存组装后的现场 snapshot 以及本轮将发出的消息 messages。 */
+    RunState Begin(ContextSnapshot snapshot, List<ChatMessage> messages) {
+        return new RunState(taskId, request, options, phase, round, step, true, snapshot,
+                messages, definitions, reply, nextTool, null, steps, inputTokens, outputTokens, estimated);
+    }
+
+    /** 将模型回复 response 加入本次对话 conversation，决定执行工具或等待提交问答。 */
+    RunState AfterModel(ModelReply response, ConversationContext conversation) {
+        Phase next = Phase.FINISH;
+        if (!response.message().toolCalls().isEmpty()) {
+            if (round == 8) {
+                throw new IllegalStateException("已达到 8 轮模型调用上限，模型仍要求使用工具。");
+            }
+            next = Phase.EXECUTE_TOOL;
+        }
+        conversation.AddAssistant(response.message());
+        List<String> history = new ArrayList<>(steps);
+        history.add("第 " + round + " 轮调用模型");
+        try {
+            return new RunState(taskId, request, options, next, round, step + 1, false, conversation.Snapshot(),
+                    List.of(), definitions, response, 0, null, history, Math.addExact(inputTokens, response.inputTokens()),
+                    Math.addExact(outputTokens, response.outputTokens()), estimated || response.estimated());
+        } catch (ArithmeticException exception) {
+            throw new IllegalStateException("模型累计用量超出支持的范围。", exception);
+        }
+    }
+
+    /** 将工具结果 result 按原编号配对，使用安全名称 name 记录步骤，推进调用位置。 */
+    public RunState AfterTool(ToolResult result, String name) {
+        if (!Call().id().equals(result.callId())) {
+            throw new IllegalStateException("工具结果与当前调用不匹配。");
+        }
+        ConversationContext conversation = new ConversationContext(context);
+        conversation.AddToolResult(result.callId(), result.content());
+        boolean last = nextTool + 1 == reply.message().toolCalls().size();
+        List<String> history = new ArrayList<>(steps);
+        history.add("工具 " + name + (result.success() ? " 成功" : " 失败"));
+        return new RunState(taskId, request, options, last ? Phase.CALL_MODEL : Phase.EXECUTE_TOOL,
+                last ? round + 1 : round, step + 1, false, conversation.Snapshot(), List.of(), definitions,
+                reply, nextTool + 1, result, history, inputTokens, outputTokens, estimated);
+    }
+
+    /** 生成最终回答和用量。 */
+    public AgentResult Result() {
+        if (phase != Phase.FINISH) {
+            throw new IllegalStateException("任务尚未到达最终提交阶段。");
+        }
+        return new AgentResult(request.sessionId(), taskId, reply.message().content(), steps,
+                inputTokens, outputTokens, estimated, options.Cost(inputTokens, outputTokens));
+    }
+
+    /** 返回等待与最新记忆一同提交的问答。 */
+    public CompletedTurn Turn() {
+        AgentResult result = Result();
+        return new CompletedTurn(taskId, request.message(), result.reply(), steps, inputTokens,
+                outputTokens, estimated, result.cost());
+    }
+}
