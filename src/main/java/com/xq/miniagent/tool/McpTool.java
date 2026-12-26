@@ -23,4 +23,17 @@ record McpTool(ToolDefinition definition, String remoteName, McpClient client, T
     public String Execute(String argumentsJson) {
         return client.Call(remoteName, arguments.Parse(argumentsJson));
     }
+
+    /** 保存服务、原名和模型可见的定义。 */
+    @Override
+    public ToolIdentity Identity() {
+        return new ToolIdentity(definition, RetrySafety(), IdempotencyCondition(), client.ServiceId(), remoteName);
+    }
+
+    /** 核对 original 对应的端点、原名和参数结构，忽略发现顺序产生的新别名。 */
+    @Override
+    public boolean Matches(ToolIdentity original) {
+        return client.ServiceId().equals(original.serviceId()) && remoteName.equals(original.originalName())
+                && arguments.Parse(definition.parametersJson()).equals(arguments.Parse(original.definition().parametersJson()));
+    }
 }

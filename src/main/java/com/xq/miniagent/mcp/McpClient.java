@@ -356,4 +356,15 @@ public class McpClient implements AutoCloseable {
             }
         }
     }
+
+    /** 用完整端点的摘要区分服务，避免在检查点中保留 URL 内可能携带的连接信息。 */
+    public String ServiceId() {
+        try {
+            byte[] address = endpoint.toExternalForm().getBytes(StandardCharsets.UTF_8);
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(address);
+            return java.util.HexFormat.of().formatHex(digest);
+        } catch (java.security.NoSuchAlgorithmException exception) {
+            throw new IllegalStateException("无法标识 MCP 服务。");
+        }
+    }
 }

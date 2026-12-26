@@ -10,6 +10,7 @@ public final class ToolRegistry {
 
     private final Map<String, Tool> tools = new LinkedHashMap<>();
     private final List<ToolDefinition> definitions;
+    private final java.util.Set<String> missing = new java.util.HashSet<>();
 
     /** 登记 availableTools，重名时阻止任务继续，防止同名工具互相覆盖。 */
     public ToolRegistry(List<Tool> availableTools) {
@@ -64,6 +65,9 @@ public final class ToolRegistry {
     /** 使用 context 和原始 toolCall 执行一次操作，仅将明确的失败交回模型。 */
     public ToolResult Execute(ToolCall toolCall, ToolExecutionContext context) {
         Tool tool = tools.get(toolCall.name());
+        if (missing.contains(toolCall.name())) {
+            throw new IllegalStateException("原工具不存在或参数定义已改变。");
+        }
         if (tool == null) {
             return new ToolResult(toolCall.id(), false, "工具执行失败，工具未注册，请从本次工具列表中选择");
         }
@@ -73,6 +77,31 @@ public final class ToolRegistry {
             return new ToolResult(toolCall.id(), false, "工具执行失败，" + exception.getMessage());
         } catch (RuntimeException exception) {
             throw new UnknownToolOutcome();
+        }
+    }
+
+    /** 以原目录 original 的名称重新绑定现有资源，禁止调用在原任务目录之外的工具。 */
+    public void Restore(Map<String, ToolIdentity> original) {
+        List<Tool> discovered = List.copyOf(tools.values());
+        tools.clear();
+        // 仅恢复能够唯一识别的操作。失效项要在实际使用时阻止执行。
+        for (ToolIdentity identity : original.values()) {
+            String alias = identity.definition().name();
+            Tool matched = null;
+            // 同一模型别名可能在重新发现后属于其他工具，必须检查服务端原名。
+            for (Tool candidate : discovered) {
+                if (candidate.Matches(identity)) {
+                    if (matched != null) {
+                        throw new IllegalStateException("原工具对应多个候选项。");
+                    }
+                    matched = candidate;
+                }
+            }
+            if (matched == null) {
+                missing.add(alias);
+            } else {
+                tools.put(alias, matched);
+            }
         }
     }
 }

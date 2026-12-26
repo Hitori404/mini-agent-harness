@@ -77,6 +77,8 @@ public final class ReActAgent implements Agent {
                 ConversationContext conversation = new ConversationContext(memory, recent, request.message(),
                         resources.SkillText(), options.contextTokens());
                 state = RunState.Initial(request, taskId, options, conversation.Snapshot(), tools.Definitions(), tools.Identities());
+            } else {
+                tools.Restore(state.identities());
             }
             return Execute(state, tools, checkpoints);
         }

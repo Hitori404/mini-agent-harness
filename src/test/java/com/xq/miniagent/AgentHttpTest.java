@@ -53,6 +53,10 @@ class AgentHttpTest implements HttpHandler {
     private volatile int toolRounds;
     private volatile String followingReply;
     private volatile String remoteName;
+    private volatile boolean collidingNames;
+    private volatile boolean removeOriginal;
+    private volatile boolean changeSchema;
+    private volatile String remoteArguments;
     private volatile boolean loseRemoteReply;
     private final java.util.concurrent.atomic.AtomicInteger writes = new java.util.concurrent.atomic.AtomicInteger();
     private volatile int released;
@@ -590,14 +594,25 @@ class AgentHttpTest implements HttpHandler {
                     exchange.sendResponseHeaders(503, -1);
                     return;
                 }
-                result.putArray("tools").addObject().put("name", "note.read")
-                        .putObject("inputSchema").put("type", "object");
+                var discovered = result.putArray("tools");
+                if (collidingNames && released > 0) {
+                    discovered.addObject().put("name", "note_read")
+                            .putObject("inputSchema").put("type", "object");
+                }
+                if (!removeOriginal || released == 0) {
+                    discovered.addObject().put("name", "note.read")
+                            .putObject("inputSchema").put("type", changeSchema && released > 0 ? "array" : "object");
+                }
+                if (collidingNames && released == 0) {
+                    discovered.addObject().put("name", "note_read").putObject("inputSchema").put("type", "object");
+                }
                 if (invalidCursor) {
                     result.put("nextCursor", 2);
                 }
                 break;
             case "tools/call":
                 remoteName = request.path("params").path("name").stringValue();
+                remoteArguments = request.path("params").path("arguments").toString();
                 writes.incrementAndGet();
                 if (loseRemoteReply) {
                     return;
@@ -709,5 +724,44 @@ class AgentHttpTest implements HttpHandler {
         Await(task, "UNKNOWN");
         assertEquals(1, writes.get());
         assertEquals("UNKNOWN", Steps(task).get(1).get("status").stringValue());
+    }
+
+    /** 在第一轮请求超时后重新发现同名工具，模型仍使用原来的目录。 */
+    private JsonNode Reconnect() throws Exception {
+        failures.add(408);
+        collidingNames = true;
+        pendingCalls = """
+                {"choices":[{"message":{"role":"assistant","tool_calls":[
+                {"id":"original","type":"function","function":{"name":"mcp_note_read","arguments":"{\\"n\\":3}"}}
+                ]}}]}
+                """;
+        return Api("tasks", "caller", "alias", Body(sessionId, "读取"), 202);
+    }
+
+    /** 别名互换后调用原工具，按原调用编号传入参数并释放两次会话。 */
+    @Test
+    void RebindsTheOriginalRemoteTool() throws Exception {
+        Await(Reconnect(), "SUCCEEDED");
+        assertEquals("note.read", remoteName);
+        assertEquals("{\"n\":3}", remoteArguments);
+        assertEquals(2, released);
+        assertTrue(lastInput.toString().contains("original"));
+    }
+
+    /** 原工具已移除时，绝不调用占用旧别名的另一个工具。 */
+    @Test
+    void RejectsMissingRemoteTool() throws Exception {
+        removeOriginal = true;
+        Await(Reconnect(), "FAILED");
+        assertEquals(0, writes.get());
+        assertEquals(2, released);
+    }
+
+    /** 参数定义变动时中止调用。 */
+    @Test
+    void RejectsIncompatibleRemoteSchema() throws Exception {
+        changeSchema = true;
+        Await(Reconnect(), "FAILED");
+        assertEquals(0, writes.get());
     }
 }

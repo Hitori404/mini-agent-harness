@@ -29,6 +29,12 @@ public interface Tool {
 
     /** 返回恢复时需要核对的身份和重试保证。 */
     default ToolIdentity Identity() {
-        return new ToolIdentity(Definition(), RetrySafety(), IdempotencyCondition());
+        return new ToolIdentity(Definition(), RetrySafety(), IdempotencyCondition(), null, Definition().name());
+    }
+
+    /** 本地工具必须沿用 original 的名称和参数定义。 */
+    default boolean Matches(ToolIdentity original) {
+        return original.serviceId() == null && Definition().name().equals(original.originalName())
+                && Definition().parametersJson().equals(original.definition().parametersJson());
     }
 }
