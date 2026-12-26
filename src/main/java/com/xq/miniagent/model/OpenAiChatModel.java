@@ -36,7 +36,7 @@ public class OpenAiChatModel implements ChatModel {
     private final String apiKey;
     private final HttpClient httpClient;
 
-    /** 连接由启动者指定的无密钥测试服务或代理，地址 modelUrl 和模型 modelName 均不取自任务正文。 */
+    /** 用 mapper 编解码测试服务或代理请求，地址 modelUrl 和模型 modelName 均不取自任务正文。 */
     public static OpenAiChatModel ForExecutor(ObjectMapper mapper, String modelUrl, String modelName) {
         return new OpenAiChatModel(mapper, modelUrl, modelName, null);
     }

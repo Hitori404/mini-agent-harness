@@ -34,6 +34,9 @@ class ExecutorTest implements HttpHandler {
     private volatile int released;
     private volatile boolean failModel;
     private volatile boolean sentAuthorization;
+    private volatile boolean useRemote;
+    private volatile String remoteName;
+    private volatile int discoveries;
     @TempDir
     Path directory;
 
@@ -92,7 +95,7 @@ class ExecutorTest implements HttpHandler {
                 return;
             }
             requests.add(mapper.readTree(exchange.getRequestBody()));
-            if (failModel) {
+            if (failModel && requests.size() == 2) {
                 exchange.sendResponseHeaders(503, -1);
                 return;
             }
@@ -104,13 +107,20 @@ class ExecutorTest implements HttpHandler {
                     {"choices":[{"message":{"role":"assistant","content":"完成"}}],
                     "usage":{"prompt_tokens":25,"completion_tokens":4}}
                     """;
+            if (useRemote && requests.size() == 1) {
+                response = """
+                        {"choices":[{"message":{"role":"assistant","tool_calls":[
+                        {"id":"time","type":"function","function":{"name":"current_time","arguments":"{}"}},
+                        {"id":"read","type":"function","function":{"name":"mcp_note_read","arguments":"{}"}}]}}]}
+                        """;
+            }
             byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(200, bytes.length);
             exchange.getResponseBody().write(bytes);
         }
     }
 
-    /** 在 exchange 上提供一个允许的原名与一个会生成相同别名的未授权工具。 */
+    /** 在 exchange 上仅提供调用服务，记录实际访问的工具原名及全量目录请求。 */
     private void HandleMcp(HttpExchange exchange) throws IOException {
         if ("DELETE".equals(exchange.getRequestMethod())) {
             released++;
@@ -130,9 +140,12 @@ class ExecutorTest implements HttpHandler {
                 exchange.sendResponseHeaders(202, -1);
                 return;
             case "tools/list":
-                var tools = result.putArray("tools");
-                tools.addObject().put("name", "note_read").putObject("inputSchema").put("type", "object");
-                tools.addObject().put("name", "note.read").putObject("inputSchema").put("type", "object");
+                discoveries++;
+                exchange.sendResponseHeaders(403, -1);
+                return;
+            case "tools/call":
+                remoteName = request.path("params").path("name").stringValue();
+                result.putArray("content").addObject().put("type", "text").put("text", "本次笔记");
                 break;
             default:
                 exchange.sendResponseHeaders(400, -1);
@@ -147,20 +160,30 @@ class ExecutorTest implements HttpHandler {
     /** 未授权工具按编号返回失败，模型中断时退出并给出所在步骤，两条路径都关闭远端会话。 */
     @Test
     void ReleasesResourcesOnToolFailureAndModelInterruption() throws Exception {
-        String body = input.replace("\"tools\":[\"current_time\"]", "\"mcpTools\":[\"note.read\"]");
+        useRemote = true;
+        var task = (tools.jackson.databind.node.ObjectNode) mapper.readTree(input);
+        task.remove("tools");
+        task.putArray("mcpTools").addObject().put("name", "note.read").put("description", "本次读取")
+                .put("parametersJson", "{\"type\":\"object\"}");
+        String body = task.toString();
         JsonNode completed = Execute(body, 0);
         assertEquals(1, released);
         assertEquals(1, requests.getFirst().path("tools").size());
-        assertEquals("note.read", requests.getFirst().path("tools").path(0).path("function").path("description").stringValue());
+        assertEquals("本次读取", requests.getFirst().path("tools").path(0).path("function").path("description").stringValue());
+        assertEquals("note.read", remoteName);
         assertTrue(completed.path("result").path("steps").path(1).stringValue().contains("失败"));
         JsonNode messages = requests.getLast().path("messages");
-        assertEquals("time", messages.path(messages.size() - 1).path("tool_call_id").stringValue());
+        assertEquals("time", messages.path(messages.size() - 2).path("tool_call_id").stringValue());
+        assertEquals("read", messages.path(messages.size() - 1).path("tool_call_id").stringValue());
+        assertEquals("本次笔记", messages.path(messages.size() - 1).path("content").stringValue());
+        requests.clear();
         failModel = true;
         JsonNode failed = Execute(body, 1);
         assertEquals(2, released);
         assertEquals("CALL_MODEL", failed.path("phase").stringValue());
         assertEquals("TemporaryModelFailure", failed.path("error").stringValue());
-        assertEquals(1, failed.path("step").intValue());
+        assertEquals(4, failed.path("step").intValue());
+        assertEquals(0, discoveries);
         assertFalse(failed.has("memory"));
         assertFalse(failed.has("result"));
         assertFalse(sentAuthorization);

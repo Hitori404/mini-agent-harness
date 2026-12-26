@@ -35,6 +35,11 @@ final class Workspace {
         this.sessionDirectory = this.workspaceRoot.resolve("sessions").resolve(sessionKey);
     }
 
+    /** 检查实际读写目录。无法确定目录不存在时，禁止将该会话交给新调用者。 */
+    boolean HasSessionDirectory() {
+        return !Files.notExists(sessionDirectory, LinkOption.NOFOLLOW_LINKS);
+    }
+
     /**
      * 按名称读取技能说明。
      *

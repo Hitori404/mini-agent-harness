@@ -44,7 +44,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 ```
 
 - `taskId`、`traceId`、`request` 必填。可提供 `options`（含 `contextTokens` 和可选单价）、`memory` 和 `recent`（已按顺序筛选的未压缩问答）。指定 `request.skill` 时一同传入 `skillText` 正文，最多 16 KiB。
-- 未指定工具时没有可用工具。本地 `tools` 只支持 `current_time`。需要远端工具时设置 `EXECUTOR_MCP_URL`，用 `mcpTools` 明确列出获准的远端原名，例如 `["note.read"]`。缺失或重名时中止。
+- 未指定工具时没有可用工具。本地 `tools` 只支持 `current_time`。需要远端工具时设置 `EXECUTOR_MCP_URL`。由可信启动方核对该服务的原名和参数定义，用 `mcpTools` 仅传入获准的定义，例如 `[{"name":"note.read","description":"读取笔记","parametersJson":"{\"type\":\"object\"}"}]`。执行器只调用指定的原名，不请求完整目录。服务端仍应限制本次任务的权限。
 - 退出码 0 时 `phase` 为 `FINISH`，`result` 包含回答、步骤和用量，`memory` 是待提交记忆。执行器不写问答。失败退出码为 1，返回错误类型、阶段及已有的步骤位置。外部操作可能已生效，不能依据退出码直接重放。
 - [ExecutorTask](src/main/java/com/xq/miniagent/executor/ExecutorTask.java) 可用调用方持有的 `CheckpointStore` 继续同一任务。命令行模式的检查点仅保存在本次进程内。独立验证见 [ExecutorTest](src/test/java/com/xq/miniagent/ExecutorTest.java)。
 

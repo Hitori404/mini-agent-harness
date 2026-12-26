@@ -11,6 +11,7 @@ import com.xq.miniagent.session.ConversationTurn;
 import com.xq.miniagent.session.SessionMemory;
 import com.xq.miniagent.session.SessionStore;
 import com.xq.miniagent.tool.ExecutorResources;
+import com.xq.miniagent.tool.ToolDefinition;
 import tools.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
@@ -19,11 +20,11 @@ import java.util.Set;
 
 /**
  * taskId 和 traceId 分别标识任务与受理请求。只读输入包括请求 request、预算和单价 options、
- * 会话记忆 memory、未压缩问答 recent、技能正文 skillText、允许的本地工具名 tools 和远端原名 mcpTools。
+ * 会话记忆 memory、未压缩问答 recent、技能正文 skillText、允许的本地工具名 tools 和远端定义 mcpTools。
  */
 public record ExecutorTask(String taskId, String traceId, AgentRequest request, AgentOptions options,
                            SessionMemory memory, List<ConversationTurn> recent, String skillText,
-                           Set<String> tools, Set<String> mcpTools) implements SessionStore {
+                           Set<String> tools, List<ToolDefinition> mcpTools) implements SessionStore {
 
     /** 验证任务与技能，未提供的上下文按空会话处理。 */
     public ExecutorTask {
@@ -36,7 +37,7 @@ public record ExecutorTask(String taskId, String traceId, AgentRequest request, 
         memory = memory == null ? new SessionMemory("", "", 0) : memory;
         recent = recent == null ? List.of() : List.copyOf(recent);
         tools = tools == null ? Set.of() : Set.copyOf(tools);
-        mcpTools = mcpTools == null ? Set.of() : Set.copyOf(mcpTools);
+        mcpTools = mcpTools == null ? List.of() : List.copyOf(mcpTools);
         skillText = skillText == null ? "" : skillText;
         boolean hasSkill = request.skill() != null && !request.skill().isBlank();
         if (hasSkill == skillText.isEmpty() || skillText.getBytes(StandardCharsets.UTF_8).length > 16384) {

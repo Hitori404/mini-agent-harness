@@ -84,7 +84,7 @@ class AgentHttpTest implements HttpHandler {
         application = SpringApplication.run(MiniAgentHarnessApplication.class,
                 "--agent.retry-delay-ms=200", "--agent.wait-ms=900", "--agent.scheduling=" + scheduling, "--agent.scan-ms=50",
                 "--server.port=0", "--agent.api-key=old-shared", "--agent.admin-key=manager",
-                "--agent.callers=alice=caller,bob=visitor", "--spring.datasource.url=" + database,
+                "--agent.callers=alice=caller,bob=visitor,third=third\"secret", "--spring.datasource.url=" + database,
                 "--agent.checkpoint-bytes=" + checkpointBytes,
                 "--agent.workspace=" + workspace, "--agent.model.url=" + base + "/chat",
                 "--agent.model.name=local", "--agent.model.api-key=local", "--agent.mcp-url=" + base + mcpPath);
@@ -115,6 +115,21 @@ class AgentHttpTest implements HttpHandler {
         JsonNode result = mapper.readTree(response.body());
         assertFalse(result.path("traceId").stringValue("").isBlank());
         return result;
+    }
+
+    /** 模型在 JSON 参数中回显含引号的个人凭据时，停止保存和后续调用。 */
+    @Test
+    void RejectsEscapedCredentialsInsideToolArguments() throws Exception {
+        String arguments = mapper.createObjectNode().put("path", "third\"secret").toString();
+        pendingCalls = """
+                {"choices":[{"message":{"role":"assistant","tool_calls":[
+                {"id":"a","type":"function","function":{"name":"read_file","arguments":%s}}
+                ]}}]}
+                """.formatted(mapper.writeValueAsString(arguments));
+        JsonNode failed = Run(sessionId, "检查回显", null, 400);
+        assertEquals("FAILED", failed.path("status").stringValue());
+        assertEquals(1, requests.get());
+        assertEquals(1, Steps(failed).size());
     }
 
     /** 切换会话和重启后，只有大小写完全相同的会话能恢复之前的记忆。 */
@@ -297,9 +312,12 @@ class AgentHttpTest implements HttpHandler {
     /** 仅存文件的旧会话不可自动认领。两个合法会话使用同名文件时返回各自的内容和历史。 */
     @Test
     void ScopesFilesAndConversationBeforeRunningTools() throws Exception {
+        Path root = workspace;
+        workspace = workspace.resolve("missing").resolve("..");
+        Restart();
         String legacy = "Old-" + sessionId;
         String directory = java.util.HexFormat.of().formatHex(legacy.getBytes(StandardCharsets.UTF_8));
-        Files.writeString(Files.createDirectories(workspace.resolve("sessions").resolve(directory)).resolve("a.txt"), "旧资料");
+        Files.writeString(Files.createDirectories(root.resolve("sessions").resolve(directory)).resolve("a.txt"), "旧资料");
         Api("run", "visitor", null, Body(legacy, "读取"), 404);
         assertEquals(0, requests.get());
         String write = """

@@ -67,16 +67,7 @@ public class StepJournal {
 
     /** 检查快照或核实说明 text，避免服务回显的连接凭据和认证头进入存储。 */
     public void CheckContent(String text) {
-        credentials.CheckContent(text, mapper);
-        // 同时检查原始正文和序列化后包含转义字符的密钥。
-        for (String secret : secrets) {
-            if (!secret.isBlank()) {
-                String quoted = mapper.writeValueAsString(secret);
-                if (text.contains(secret) || text.contains(quoted.substring(1, quoted.length() - 1))) {
-                    throw new IllegalArgumentException("执行现场含有连接凭据。");
-                }
-            }
-        }
+        credentials.CheckContent(text, mapper, secrets);
         if (text.matches("(?is).*(?:authorization|x-api-key|api-key|mcp-session-id)[\\\\\"'\\s]*[:=].*")) {
             throw new IllegalArgumentException("执行现场含有认证头。");
         }

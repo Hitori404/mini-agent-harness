@@ -61,14 +61,33 @@ public final class CallerCredentials {
         }
     }
 
-    /** 通过 mapper 同时检查 text 中的原始和 JSON 转义形式，不向其他组件提供个人密钥。 */
-    public void CheckContent(String text, ObjectMapper mapper) {
+    /** 用 mapper 检查 text 中的个人密钥和其他连接凭据 secrets，不向其他组件提供个人密钥。 */
+    public void CheckContent(String text, ObjectMapper mapper, Iterable<String> secrets) {
         // 上游可能回显任意一名调用者的密钥。
         for (String key : callers.values()) {
-            String quoted = mapper.writeValueAsString(key);
-            if (text.contains(key) || text.contains(quoted.substring(1, quoted.length() - 1))) {
-                throw new IllegalArgumentException("执行现场含有调用凭据。");
+            CheckSecret(text, key, mapper);
+        }
+        // 管理、模型、数据库和已停用的共享密钥使用同一套检查。
+        for (String secret : secrets) {
+            if (!secret.isBlank()) {
+                CheckSecret(text, secret, mapper);
             }
+        }
+    }
+
+    /** 用 mapper 编码 secret，检查 text 中的原文、普通 JSON 字段和嵌套的工具参数。 */
+    private void CheckSecret(String text, String secret, ObjectMapper mapper) {
+        String value = secret;
+        // 工具参数先序列化成字符串，再随整个检查点序列化一次。
+        for (int depth = 0; depth <= 2; depth++) {
+            if (text.contains(value)) {
+                throw new IllegalArgumentException("执行现场含有连接凭据。");
+            }
+            String quoted = mapper.writeValueAsString(value);
+            if (quoted.length() == value.length() + 2) {
+                return;
+            }
+            value = quoted.substring(1, quoted.length() - 1);
         }
     }
 }

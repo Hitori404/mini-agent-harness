@@ -31,8 +31,7 @@ public class ExampleRunResourceProvider implements RunResourceProvider {
 
     /** 确认 sessionId 是否已有文件目录。无法确认不存在时按已有目录保护。 */
     public boolean HasSessionDirectory(String sessionId) {
-        Path directory = workspaceRoot.resolve("sessions").resolve(SessionKey(sessionId));
-        return !java.nio.file.Files.notExists(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        return new Workspace(workspaceRoot, SessionKey(sessionId)).HasSessionDirectory();
     }
 
     /** 将区分大小写的 sessionId 转换为同一套目录名。 */
@@ -52,7 +51,7 @@ public class ExampleRunResourceProvider implements RunResourceProvider {
             tools.add(new CurrentTimeTool(arguments));
             tools.add(new ReadFileTool(arguments, workspace));
             tools.add(new WriteFileTool(arguments, workspace));
-            AddRemoteTools(tools, arguments, mcpClient, null);
+            AddRemoteTools(tools, arguments, mcpClient, mcpClient.ListTools());
             return new Resources(workspace.ReadSkill(skill), List.copyOf(tools), mcpClient);
         } catch (RuntimeException exception) {
             mcpClient.close();
@@ -60,30 +59,21 @@ public class ExampleRunResourceProvider implements RunResourceProvider {
         }
     }
 
-    /** 用 arguments 将 mcpClient 发现的工具登记到 tools，只接受 allowed 指定的原名。应用模式传 null。 */
-    static void AddRemoteTools(List<Tool> tools, ToolArguments arguments, McpClient mcpClient, Set<String> allowed) {
+    /** 将已获准的 definitions 登记到 tools，使用 arguments 解析参数，通过 mcpClient 按原名调用。 */
+    static void AddRemoteTools(List<Tool> tools, ToolArguments arguments, McpClient mcpClient,
+                               List<ToolDefinition> definitions) {
         Set<String> names = new HashSet<>();
-        Set<String> found = new HashSet<>();
         // 本地名称优先，远程工具与已有名称冲突时追加序号。
         for (Tool tool : tools) {
             names.add(tool.Definition().name());
         }
         // 保留远端工具的原名，模型使用转换后的唯一名称。
-        for (ToolDefinition remote : mcpClient.ListTools()) {
+        for (ToolDefinition remote : definitions) {
             String remoteName = remote.name();
-            if (allowed != null && !allowed.contains(remoteName)) {
-                continue;
-            }
-            if (allowed != null && !found.add(remoteName)) {
-                throw new IllegalStateException("远端工具原名重复。");
-            }
             String name = ModelName(remoteName, names);
             names.add(name);
             ToolDefinition definition = new ToolDefinition(name, remote.description(), remote.parametersJson());
             tools.add(new McpTool(definition, remoteName, mcpClient, arguments));
-        }
-        if (allowed != null && !found.containsAll(allowed)) {
-            throw new IllegalStateException("缺少指定的远端工具。");
         }
     }
 
