@@ -30,7 +30,10 @@ public class TaskScheduler implements org.springframework.beans.factory.SmartIni
     private final ReActAgent agent;
     private final ObjectMapper mapper;
 
-    /** 绑定队列 tasks、最终提交服务 completion、执行器 agent 和请求解码器 mapper。 */
+    /**
+     * 绑定队列 tasks、最终提交服务 completion、执行器 agent 和请求解码器 mapper。
+     * 通过 journal 持久化现场，由 retry 安排重试，recovery 检查上次进程中断的任务。
+     */
     public TaskScheduler(TaskRepository tasks, TaskCompletionService completion, ReActAgent agent,
                          ObjectMapper mapper, StepJournal journal, TaskRetry retry, TaskRecovery recovery) {
         this.recovery = recovery;

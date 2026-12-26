@@ -97,7 +97,7 @@ public final class ReActAgent implements Agent {
                 messages = conversation.Messages(chatModel, state.AvailableTools());
             }
             if (state.started() && state.phase() == RunState.Phase.EXECUTE_TOOL) {
-                tools.CheckRetry(state.Call(), state.identities().get(state.Call().name()));
+                tools.CheckRetry(state.Call(), state.CurrentIdentity());
             }
             state = state.Begin(conversation.Snapshot(), messages);
             if (checkpoints != null) {

@@ -116,7 +116,7 @@ public class TaskRepository {
         }
     }
 
-    /** 将仍在执行的 task 标为明确失败，保存公开原因 reason 并放行下一项。 */
+    /** 将仍在执行的 task 标为明确失败，保存分类 kind 和公开原因 reason 并放行下一项。 */
     @Transactional
     public void Fail(TaskRecord task, String kind, String reason) {
         if (IsHead(task.sessionId(), task.taskId()) && jdbc.sql("""

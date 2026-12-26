@@ -16,9 +16,11 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 任务的不可变执行现场。step 从 1 开始，started 表示已经登记当前调用，尚无结果。
+ * taskId 标识请求 request，options 保存输入预算和单价，phase、round 标记阶段和轮次。
+ * step 从 1 开始，started 表示已登记尝试 attempt 但尚无结果，operationId 在工具重试期间保持不变。
  * context 保留可继续压缩的历史和消息，input 保存实际模型输入。reply 与 nextTool 确定待执行调用。
- * steps 记录已完成的操作，inputTokens、outputTokens 和 estimated 仅累计已收到的回复。
+ * definitions 与 identities 固定模型定义与执行身份，toolResult 保存刚取得的结果，steps 是已完成步骤。
+ * inputTokens、outputTokens 和 estimated 累计已收到的回复，unconfirmedCost 标记可能额外计费。
  */
 public record RunState(String taskId, AgentRequest request, AgentOptions options, Phase phase,
                        int round, int step, boolean started, int attempt, String operationId, ContextSnapshot context,
@@ -37,7 +39,7 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
         steps = List.copyOf(steps);
     }
 
-    /** 用请求 request、任务 taskId、配置 options、初始现场 context 和工具 definitions 建立第一轮。 */
+    /** 用请求 request、任务 taskId、配置 options、初始现场 context、工具 definitions 和原始身份 identities 建立第一轮。 */
     static RunState Initial(AgentRequest request, String taskId, AgentOptions options,
                             ContextSnapshot context, List<ToolDefinition> definitions,
                             Map<String, ToolIdentity> identities) {
@@ -132,5 +134,10 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
         return new RunState(taskId, request, options, phase, round, step, false, attempt, operationId, context,
                 input, definitions, identities, reply, nextTool, toolResult, steps, inputTokens, outputTokens,
                 estimated, unconfirmedCost);
+    }
+
+    /** 取得当前调用在任务开始时绑定的工具身份。 */
+    public ToolIdentity CurrentIdentity() {
+        return identities.get(Call().name());
     }
 }

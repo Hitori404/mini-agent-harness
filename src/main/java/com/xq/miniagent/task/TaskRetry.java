@@ -74,7 +74,7 @@ public class TaskRetry {
             throw new TaskConflict("任务已离开队首。");
         }
         RunState state = journal.Load(task.taskId());
-        var identity = state.identities().get(state.Call().name());
+        var identity = state.CurrentIdentity();
         String status = jdbc.sql("""
                 SELECT status FROM agent_task_step WHERE task_id=? AND step_no=? AND attempt_no=? FOR UPDATE
                 """).params(task.taskId(), state.step(), state.attempt()).query(String.class).single();

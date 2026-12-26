@@ -1,6 +1,6 @@
 package com.xq.miniagent.tool;
 
-/** 保存模型定义 definition、重试类型 safety 及非敏感的幂等条件标识 condition。 */
+/** 保存模型定义 definition、重试类型 safety、非敏感条件 condition、服务标识 serviceId 和原名 originalName。 */
 public record ToolIdentity(ToolDefinition definition, ToolRetrySafety safety, String condition,
                            String serviceId, String originalName) {
 

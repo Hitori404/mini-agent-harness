@@ -198,6 +198,13 @@ class AgentHttpTest implements HttpHandler {
 
     /** 调用 path，按需提供凭据 key、幂等键 token 和 JSON body，确认 expected 并返回响应。 */
     private JsonNode Api(String path, String key, String token, String body, int expected) throws Exception {
+        HttpResponse<String> response = client.send(Request(path, key, token, body), HttpResponse.BodyHandlers.ofString());
+        assertEquals(expected, response.statusCode(), response.body());
+        return mapper.readTree(response.body());
+    }
+
+    /** 创建指向 path 的请求，按需设置凭据 key、幂等键 token 和正文 body。 */
+    private HttpRequest Request(String path, String key, String token, String body) {
         HttpRequest.Builder request = HttpRequest.newBuilder(endpoint.resolve("/agent/" + path));
         if (key != null) {
             request.header("X-API-Key", key);
@@ -208,9 +215,7 @@ class AgentHttpTest implements HttpHandler {
         if (body != null) {
             request.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body));
         }
-        HttpResponse<String> response = client.send(request.build(), HttpResponse.BodyHandlers.ofString());
-        assertEquals(expected, response.statusCode(), response.body());
-        return mapper.readTree(response.body());
+        return request.build();
     }
 
     /** 创建指定会话 id 和消息 message 的请求体。 */
@@ -246,12 +251,10 @@ class AgentHttpTest implements HttpHandler {
         CancelPending(sessionId.toLowerCase());
     }
 
-    /** 在后台提交携带同一 token 的请求 body，返回待检查的 HTTP 响应。 */
+    /** 在后台向 path 提交携带同一 token 的请求 body，返回待检查的 HTTP 响应。 */
     private java.util.concurrent.CompletableFuture<HttpResponse<String>> StartRequest(
             String path, String token, String body) {
-        HttpRequest request = HttpRequest.newBuilder(endpoint.resolve("/agent/" + path))
-                .header("Content-Type", "application/json").header("X-API-Key", "caller")
-                .header("Idempotency-Key", token).POST(HttpRequest.BodyPublishers.ofString(body)).build();
+        HttpRequest request = Request(path, "caller", token, body);
         return client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
     }
 
@@ -455,16 +458,11 @@ class AgentHttpTest implements HttpHandler {
         Await(next, "SUCCEEDED");
         Api("tasks/" + next.get("taskId").stringValue() + "/cancel", "caller", null, "{}", 409);
         assertEquals(1, requests.get());
-        JsonNode race = Api("tasks", "caller", "race", body, 202);
-        var response = StartRequest("tasks/" + race.get("taskId").stringValue() + "/cancel", "race", "{}").get();
-        if (response.statusCode() == 200) {
-            Await(race, "CANCELLED");
-            assertEquals(1, requests.get());
-        } else {
-            assertEquals(409, response.statusCode());
-            Await(race, "SUCCEEDED");
-            assertEquals(2, requests.get());
-        }
+        assertEquals(0, writes.get());
+        assertTrue(Steps(first).isEmpty());
+        assertTrue(Steps(tail).isEmpty());
+        var jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM agent_turn WHERE session_id=?", Integer.class, sessionId));
     }
 
     /** 取消本测试会话 id 遗留的未启动任务，避免下一次启动时访问错误的模拟服务。 */
@@ -942,9 +940,7 @@ class AgentHttpTest implements HttpHandler {
 
     /** 针对指定 path 并发提交管理员的核实结论 body。 */
     private java.util.concurrent.CompletableFuture<HttpResponse<String>> Decide(String path, String body) {
-        HttpRequest request = HttpRequest.newBuilder(endpoint.resolve("/agent/" + path))
-                .header("Content-Type", "application/json").header("X-API-Key", "manager")
-                .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+        HttpRequest request = Request(path, "manager", null, body);
         return client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
     }
 
@@ -1210,5 +1206,44 @@ class AgentHttpTest implements HttpHandler {
                 """);
         Api(path, "manager", null, body, 200);
         Await(task, "FAILED");
+    }
+
+    /** 让领取事务持有队首行锁并停在状态更新处，再并发发出取消请求。 */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "AGENT_TEST_FAULTS", matches = "true")
+    void DoesNotCancelWhileClaimCommits() throws Exception {
+        var jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+        String trigger = "claim_" + sessionId.replace("-", "");
+        String ready = "ready_" + sessionId;
+        String gate = "gate_" + sessionId;
+        jdbc.execute("CREATE TRIGGER " + trigger + " BEFORE UPDATE ON agent_task FOR EACH ROW "
+                + "BEGIN IF NEW.session_id='" + sessionId + "' AND OLD.status='PENDING' AND NEW.status='RUNNING' "
+                + "THEN DO GET_LOCK('" + ready + "',0); DO GET_LOCK('" + gate + "',10); "
+                + "DO RELEASE_LOCK('" + gate + "'); DO RELEASE_LOCK('" + ready + "'); END IF; END");
+        try (var connection = application.getBean(javax.sql.DataSource.class).getConnection();
+             var statement = connection.createStatement()) {
+            statement.execute("SELECT GET_LOCK('" + gate + "',0)");
+            try {
+                JsonNode task = Api("tasks", "caller", "race", Body(sessionId, "启动竞争"), 202);
+                long deadline = System.nanoTime() + 5_000_000_000L;
+                // 只有调度线程进入领取事务的触发器后，才开始取消请求。
+                while (jdbc.queryForObject("SELECT IS_USED_LOCK(?)", Long.class, ready) == null) {
+                    assertTrue(System.nanoTime() < deadline);
+                    Thread.sleep(10);
+                }
+                var cancel = StartRequest("tasks/" + task.get("taskId").stringValue() + "/cancel", "race", "{}");
+                assertEquals(0, requests.get());
+                assertFalse(cancel.isDone());
+                statement.execute("SELECT RELEASE_LOCK('" + gate + "')");
+                assertEquals(409, cancel.get().statusCode());
+                Await(task, "SUCCEEDED");
+                assertEquals(1, requests.get());
+                assertEquals(1, Steps(task).size());
+            } finally {
+                statement.execute("SELECT RELEASE_LOCK('" + gate + "')");
+            }
+        } finally {
+            jdbc.execute("DROP TRIGGER " + trigger);
+        }
     }
 }

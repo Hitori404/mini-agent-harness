@@ -2,6 +2,7 @@ package com.xq.miniagent.controller;
 
 import com.xq.miniagent.agent.AgentRequest;
 import com.xq.miniagent.task.TaskConflict;
+import com.xq.miniagent.task.TaskWaiter;
 import com.xq.miniagent.task.TaskRecord;
 import com.xq.miniagent.task.TaskRepository;
 import com.xq.miniagent.task.StepJournal;
@@ -34,7 +35,10 @@ public class TaskController {
     private final long waitMillis;
     private static final org.slf4j.Logger logger = org.slf4j.LoggerFactory.getLogger(TaskController.class);
 
-    /** 注入任务存储 tasks、响应转换器 mapper 及分离的普通密钥 apiKey 和管理密钥 adminKey。 */
+    /**
+     * 注入任务存储 tasks、响应转换器 mapper、步骤记录 journal、核实服务 resolutions。
+     * 分离普通密钥 apiKey 与管理密钥 adminKey，waitMillis 限定同步等待时长。
+     */
     public TaskController(TaskRepository tasks, ObjectMapper mapper, StepJournal journal, ResolutionService resolutions,
                           @Value("${agent.api-key}") String apiKey, @Value("${agent.admin-key}") String adminKey,
                           @Value("${agent.wait-ms:120000}") long waitMillis) {
@@ -141,22 +145,7 @@ public class TaskController {
         Authorize(credential, apiKey);
         TaskRecord task = Accept(request, key);
         boolean alreadyEnded = task.Terminal();
-        long start = System.nanoTime();
-        long budget = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(waitMillis);
-        // 轮询之间不持有数据库连接。人工核实状态立即结束同步等待。
-        while (!task.Terminal() && !"UNKNOWN".equals(task.status())) {
-            long remaining = budget - (System.nanoTime() - start);
-            if (remaining <= 0) {
-                break;
-            }
-            try {
-                java.util.concurrent.TimeUnit.NANOSECONDS.sleep(Math.min(remaining, 50_000_000L));
-            } catch (InterruptedException exception) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-            task = tasks.Get(task.taskId());
-        }
+        task = new TaskWaiter(tasks, task).Await(waitMillis);
         int code = task.Terminal() ? 200 : 202;
         if (!alreadyEnded && "FAILED".equals(task.status())) {
             code = "INVALID".equals(task.failureKind()) ? 400 : 502;
