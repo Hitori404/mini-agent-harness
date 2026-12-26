@@ -48,6 +48,8 @@ class AgentHttpTest implements HttpHandler {
     private volatile String pauseMessage;
     private boolean scheduling = true;
     private String mcpPath = "/mcp";
+    private String database = System.getenv("AGENT_TEST_DB_URL");
+    private int checkpointBytes = 4194304;
     private volatile String pendingCalls;
     private final java.util.List<JsonNode> inputs = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final java.util.Queue<Integer> failures = new java.util.concurrent.ConcurrentLinkedQueue<>();
@@ -79,7 +81,8 @@ class AgentHttpTest implements HttpHandler {
         String base = "http://127.0.0.1:" + upstream.getAddress().getPort();
         application = SpringApplication.run(MiniAgentHarnessApplication.class,
                 "--agent.retry-delay-ms=200", "--agent.wait-ms=900", "--agent.scheduling=" + scheduling, "--agent.scan-ms=50",
-                "--server.port=0", "--agent.api-key=caller", "--agent.admin-key=manager", "--spring.datasource.url=" + System.getenv("AGENT_TEST_DB_URL"),
+                "--server.port=0", "--agent.api-key=caller", "--agent.admin-key=manager", "--spring.datasource.url=" + database,
+                "--agent.checkpoint-bytes=" + checkpointBytes,
                 "--agent.workspace=" + workspace, "--agent.model.url=" + base + "/chat",
                 "--agent.model.name=local", "--agent.model.api-key=local", "--agent.mcp-url=" + base + mcpPath);
         int port = ((WebServerApplicationContext) application).getWebServer().getPort();
@@ -970,5 +973,96 @@ class AgentHttpTest implements HttpHandler {
         Await(task, "FAILED");
         Await(next, "SUCCEEDED");
         assertEquals(1, writes.get());
+    }
+
+    /** 检查开启调度前创建的五张表与受理、问答和尝试唯一性。 */
+    private void CheckSchema() {
+        var jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+        assertEquals(5, jdbc.queryForObject("""
+                SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()
+                AND table_name IN ('agent_session','agent_turn','agent_task','agent_task_step','agent_session_queue')
+                """, Integer.class));
+        var keys = jdbc.queryForList("""
+                SELECT GROUP_CONCAT(column_name ORDER BY seq_in_index) FROM information_schema.statistics
+                WHERE table_schema=DATABASE() AND table_name IN ('agent_task','agent_task_step') AND non_unique=0
+                GROUP BY table_name,index_name
+                """, String.class);
+        assertTrue(keys.containsAll(java.util.List.of("session_id,idempotency_key", "session_id,sequence_no",
+                "turn_id", "task_id,step_no,attempt_no")), keys.toString());
+    }
+
+    /** 在普通专用库中核对实际建表结构。 */
+    @Test
+    void CreatesTaskTablesAndUniqueKeys() {
+        CheckSchema();
+    }
+
+    /** 在另一个空测试库先执行原版 DDL，写入历史问答后再启动新应用。只向新库写入测试数据。 */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "AGENT_TEST_UPGRADE_URL",
+            matches = "jdbc:mysql://[a-zA-Z0-9.-]+(?::[0-9]+)?/mini_agent_harness_test_upgrade\\w*")
+    void UpgradesLegacyTurnsWithoutClaimingThem() throws Exception {
+        application.close();
+        database = System.getenv("AGENT_TEST_UPGRADE_URL");
+        var fixture = new org.springframework.jdbc.datasource.DriverManagerDataSource(database,
+                System.getenv().getOrDefault("AGENT_DB_USERNAME", "root"),
+                System.getenv().getOrDefault("AGENT_DB_PASSWORD", ""));
+        var jdbc = new org.springframework.jdbc.core.JdbcTemplate(fixture);
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()", Integer.class),
+                "升级测试要求单独的空数据库");
+        new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                new org.springframework.core.io.ClassPathResource("legacy-schema.sql")).execute(fixture);
+        jdbc.update("INSERT INTO agent_session VALUES(?,?,?,0)", sessionId, "", "旧记忆");
+        jdbc.update("""
+                INSERT INTO agent_turn(session_id,trace_id,question,answer,steps,input_tokens,output_tokens,estimated)
+                VALUES(?,UUID(),'原问题','原回答','',3,4,FALSE)
+                """, sessionId);
+        StartApplication();
+        CheckSchema();
+        JsonNode current = Run(sessionId, "新问题", null, 200);
+        assertTrue(lastInput.toString().contains("旧记忆"));
+        assertTrue(lastInput.toString().contains("原回答"));
+        Restart();
+        Await(current, "SUCCEEDED");
+        assertEquals(1, requests.get());
+        assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM agent_turn", Integer.class));
+        assertEquals("新问题", jdbc.queryForObject("""
+                SELECT question FROM agent_turn JOIN agent_task USING(turn_id) WHERE task_id=?
+                """, String.class, current.get("taskId").stringValue()));
+        assertEquals(1, jdbc.queryForObject("""
+                SELECT COUNT(*) FROM agent_turn LEFT JOIN agent_task USING(turn_id) WHERE task_id IS NULL
+                """, Integer.class));
+    }
+
+    /** 完整快照超限时不发出请求，不留下虚假的尝试记录。 */
+    @Test
+    void RejectsOversizedCheckpointBeforeCalling() throws Exception {
+        checkpointBytes = 128;
+        Restart();
+        JsonNode task = Api("tasks", "caller", "bounded", Body(sessionId, "限制"), 202);
+        Await(task, "FAILED");
+        assertEquals(0, requests.get());
+        assertTrue(Steps(task).isEmpty());
+    }
+
+    /** 验证同一会话不同入口并发受理，首个同步调用超时后原任务不会再次执行。 */
+    @Test
+    void ConcurrentClientsShareOneExecution() throws Exception {
+        pauseMessage = "共同提交";
+        String body = Body(sessionId, pauseMessage);
+        var sync = StartRequest("run", "cross", body);
+        var async = StartRequest("tasks", "cross", body);
+        assertTrue(paused.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals(202, async.get().statusCode());
+        assertEquals(202, sync.get().statusCode());
+        JsonNode task = mapper.readTree(async.get().body());
+        JsonNode other = mapper.readTree(sync.get().body());
+        assertEquals(task.get("taskId"), other.get("taskId"));
+        assertNotEquals(task.get("traceId"), other.get("traceId"));
+        assertEquals(1, Api("sessions/" + sessionId + "/tasks", "caller", null, null, 200).get("tasks").size());
+        release.countDown();
+        Await(task, "SUCCEEDED");
+        assertEquals(1, requests.get());
     }
 }

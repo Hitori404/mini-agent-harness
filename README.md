@@ -100,7 +100,7 @@ Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/age
 
 ## 验证
 
-`.\mvnw.cmd test` 默认运行核心库测试和 Spring 组装检查。如需运行真实 HTTP 和 MySQL 联调，在同一 MySQL 实例另建专用库并显式设置测试地址。测试沿用上面的用户名和密码，使用本机模拟的模型和 MCP 服务。测试会向测试库写入随机会话。
+`.\mvnw.cmd test` 默认运行独立执行测试和 Spring 组装检查。如需运行真实 HTTP 和 MySQL 联调，在同一 MySQL 实例另建专用库并显式设置测试地址。测试沿用上面的用户名和密码，使用本机模拟的模型和 MCP 服务。测试会向测试库写入随机会话。
 
 ```sql
 CREATE DATABASE IF NOT EXISTS mini_agent_harness_test CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
@@ -108,6 +108,18 @@ CREATE DATABASE IF NOT EXISTS mini_agent_harness_test CHARACTER SET utf8mb4 COLL
 
 ```powershell
 $env:AGENT_TEST_DB_URL = 'jdbc:mysql://127.0.0.1:3306/mini_agent_harness_test'
+.\mvnw.cmd verify
+```
+
+故障测试还需要测试账户有 TRIGGER 权限，并设置 `AGENT_TEST_FAULTS=true`。升级测试另外要求一个空库，每次验证换一个空库名。测试会向库中写入原版本的建表脚本和样本，不会清空已有数据库。例如先执行下面的 SQL，再设置两个变量并运行完整验证。
+
+```sql
+CREATE DATABASE mini_agent_harness_test_upgrade_01 CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+```
+
+```powershell
+$env:AGENT_TEST_FAULTS = 'true'
+$env:AGENT_TEST_UPGRADE_URL = 'jdbc:mysql://127.0.0.1:3306/mini_agent_harness_test_upgrade_01'
 .\mvnw.cmd verify
 ```
 
