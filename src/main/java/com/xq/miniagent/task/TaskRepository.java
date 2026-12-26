@@ -12,7 +12,7 @@ import java.util.UUID;
 @Repository
 public class TaskRepository {
     private static final String selectTask = """
-            SELECT task_id, session_id, sequence_no, status, phase, request_json, result_json, error_message, failure_kind,
+            SELECT task_id, submission_trace_id, session_id, sequence_no, status, phase, request_json, result_json, error_message, failure_kind,
                    unconfirmed_cost, retry_count, next_retry_at
             FROM agent_task
             """;
@@ -31,9 +31,9 @@ public class TaskRepository {
                 .optional().orElseThrow();
     }
 
-    /** 在 request 的会话内按 key 判重，原子写入内容、受理序号和队首。空键表示每次受理。 */
+    /** 在 request 的会话内按 key 判重，原子写入首次请求 traceId、内容、受理序号和队首。 */
     @Transactional
-    public TaskRecord Submit(AgentRequest request, String key) {
+    public TaskRecord Submit(AgentRequest request, String key, String traceId) {
         request.Validate();
         if (key != null && !key.matches("[!-~]{1,128}")) {
             throw new IllegalArgumentException("幂等键必须为 1 至 128 个可见 ASCII 字符。");
@@ -57,9 +57,9 @@ public class TaskRepository {
         }
         String taskId = UUID.randomUUID().toString();
         jdbc.sql("""
-                INSERT INTO agent_task(task_id,session_id,sequence_no,idempotency_key,request_json,status)
-                VALUES(?,?,?,?,?,'PENDING')
-                """).params(taskId, session, sequence, key, mapper.writeValueAsString(request)).update();
+                INSERT INTO agent_task(task_id,submission_trace_id,session_id,sequence_no,idempotency_key,request_json,status)
+                VALUES(?,?,?,?,?,?,'PENDING')
+                """).params(taskId, traceId, session, sequence, key, mapper.writeValueAsString(request)).update();
         jdbc.sql("""
                 UPDATE agent_session_queue SET next_sequence=next_sequence+1,
                     head_task_id=COALESCE(head_task_id,?) WHERE session_id=?

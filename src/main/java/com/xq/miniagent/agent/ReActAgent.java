@@ -51,7 +51,7 @@ public final class ReActAgent implements Agent {
         int lockIndex = Math.floorMod(request.sessionId().hashCode(), sessionLocks.length);
         synchronized (sessionLocks[lockIndex]) {
             RunState state = Resume(request, traceId, null);
-            sessionStore.Save(request.sessionId(), state.context().memory(), state.Turn());
+            sessionStore.Save(request.sessionId(), state.context().memory(), state.Turn(traceId));
             return state.Result();
         }
     }

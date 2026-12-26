@@ -30,12 +30,12 @@ public class TaskCompletionService {
                 || state.phase() != RunState.Phase.FINISH) {
             throw new TaskConflict("无法提交当前任务。");
         }
-        sessions.Save(task.sessionId(), state.context().memory(), state.Turn());
+        sessions.Save(task.sessionId(), state.context().memory(), state.Turn(task.submissionTraceId()));
         int count = jdbc.sql("""
-                UPDATE agent_task SET status='SUCCEEDED', phase='FINISH', result_json=?,
-                    turn_id=(SELECT turn_id FROM agent_turn WHERE session_id=? AND trace_id=?)
-                WHERE task_id=? AND status='RUNNING' AND phase='FINISH'
-                """).params(mapper.writeValueAsString(state.Result()), task.sessionId(), task.taskId(), task.taskId())
+                UPDATE agent_task t JOIN agent_turn a ON a.session_id=t.session_id AND a.trace_id=t.submission_trace_id
+                SET t.status='SUCCEEDED', t.turn_id=a.turn_id, t.result_json=?
+                WHERE t.task_id=? AND t.status='RUNNING' AND t.phase='FINISH'
+                """).params(mapper.writeValueAsString(state.Result()), task.taskId())
                 .update();
         if (count != 1) {
             throw new TaskConflict("任务已结束。");

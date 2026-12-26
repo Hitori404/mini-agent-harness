@@ -104,10 +104,10 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
                 inputTokens, outputTokens, estimated, options.Cost(inputTokens, outputTokens));
     }
 
-    /** 返回等待与最新记忆一同提交的问答。 */
-    public CompletedTurn Turn() {
+    /** 使用首次受理的 traceId 生成待提交问答。 */
+    public CompletedTurn Turn(String traceId) {
         AgentResult result = Result();
-        return new CompletedTurn(taskId, request.message(), result.reply(), steps, inputTokens,
+        return new CompletedTurn(traceId, request.message(), result.reply(), steps, inputTokens,
                 outputTokens, estimated, result.cost());
     }
 

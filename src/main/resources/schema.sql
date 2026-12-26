@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS agent_turn (
 
 CREATE TABLE IF NOT EXISTS agent_task (
     task_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    submission_trace_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     session_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     sequence_no BIGINT NOT NULL,
     idempotency_key VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin,

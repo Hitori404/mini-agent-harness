@@ -127,7 +127,7 @@ public class TaskController {
 
     /** 接收 request 和可选 key，记录本次请求编号到稳定任务编号的对应关系。 */
     private TaskRecord Accept(AgentRequest request, String key) {
-        TaskRecord task = tasks.Submit(request, key);
+        TaskRecord task = tasks.Submit(request, key, traceId);
         logger.info("traceId={} taskId={} status={}", traceId, task.taskId(), task.status());
         return task;
     }

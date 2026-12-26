@@ -1027,6 +1027,9 @@ class AgentHttpTest implements HttpHandler {
         Await(current, "SUCCEEDED");
         assertEquals(1, requests.get());
         assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM agent_turn", Integer.class));
+        assertEquals(current.get("traceId").stringValue(), jdbc.queryForObject("""
+                SELECT agent_turn.trace_id FROM agent_turn JOIN agent_task USING(turn_id) WHERE task_id=?
+                """, String.class, current.get("taskId").stringValue()));
         assertEquals("新问题", jdbc.queryForObject("""
                 SELECT question FROM agent_turn JOIN agent_task USING(turn_id) WHERE task_id=?
                 """, String.class, current.get("taskId").stringValue()));
