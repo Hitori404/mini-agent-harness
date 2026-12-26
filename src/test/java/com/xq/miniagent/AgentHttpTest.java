@@ -61,7 +61,7 @@ class AgentHttpTest implements HttpHandler {
     private void StartApplication() {
         String base = "http://127.0.0.1:" + upstream.getAddress().getPort();
         application = SpringApplication.run(MiniAgentHarnessApplication.class,
-                "--server.port=0", "--spring.datasource.url=" + System.getenv("AGENT_TEST_DB_URL"),
+                "--server.port=0", "--agent.api-key=caller", "--agent.admin-key=manager", "--spring.datasource.url=" + System.getenv("AGENT_TEST_DB_URL"),
                 "--agent.workspace=" + workspace, "--agent.model.url=" + base + "/chat",
                 "--agent.model.name=local", "--agent.model.api-key=local", "--agent.mcp-url=" + base + "/mcp");
         int port = ((WebServerApplicationContext) application).getWebServer().getPort();
@@ -170,6 +170,95 @@ class AgentHttpTest implements HttpHandler {
         assertEquals(1, released);
         Run(sessionId, "继续", null, 200);
         assertFalse(lastInput.toString().contains("不应写入"));
+    }
+
+    /** 调用 path，按需提供凭据 key、幂等键 token 和 JSON body，确认 expected 并返回响应。 */
+    private JsonNode Api(String path, String key, String token, String body, int expected) throws Exception {
+        HttpRequest.Builder request = HttpRequest.newBuilder(endpoint.resolve("/agent/" + path));
+        if (key != null) {
+            request.header("X-API-Key", key);
+        }
+        if (token != null) {
+            request.header("Idempotency-Key", token);
+        }
+        if (body != null) {
+            request.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body));
+        }
+        HttpResponse<String> response = client.send(request.build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(expected, response.statusCode(), response.body());
+        return mapper.readTree(response.body());
+    }
+
+    /** 创建指定会话 id 和消息 message 的请求体。 */
+    private String Body(String id, String message) {
+        return mapper.createObjectNode().put("sessionId", id).put("message", message).toString();
+    }
+
+    /** 只有授权的新请求占用序号。重复请求沿用任务编号，冲突和无凭据请求均不改变队列。 */
+    @Test
+    void AcceptsOncePerSessionAndKey() throws Exception {
+        String body = Body(sessionId, "学习");
+        Api("tasks", null, "key", body, 401);
+        Api("tasks", "bad", "key", body, 401);
+        Api("tasks", "caller", null, body, 400);
+        JsonNode first = Api("tasks", "caller", "key", body, 202);
+        assertEquals(1, first.path("sequenceNo").longValue());
+        assertEquals("PENDING", first.path("status").stringValue());
+        assertEquals(sessionId, first.path("sessionId").stringValue());
+        String path = "tasks/" + first.get("taskId").stringValue();
+        Api(path, "bad", null, null, 401);
+        Api("tasks/absent", "caller", null, null, 404);
+        JsonNode duplicate = Api("tasks", "caller", "key", body, 202);
+        assertNotEquals(first.get("traceId"), duplicate.get("traceId"));
+        assertEquals(first.get("taskId"), duplicate.get("taskId"));
+        Api("tasks", "caller", "key", Body(sessionId, "其他"), 409);
+        Api("tasks", "caller", "key", body.replace("}", ",\"skill\":\"review\"}"), 409);
+        assertEquals(first.get("taskId"), Api(path, "caller", null, null, 200).get("taskId"));
+        assertEquals(2, Api("tasks", "caller", "new", body, 202).path("sequenceNo").longValue());
+        assertEquals(1, Api("tasks", "caller", "key", Body(sessionId.toLowerCase(), "学习"), 202)
+                .path("sequenceNo").longValue());
+    }
+
+    /** 在后台提交携带同一 token 的请求 body，返回待检查的 HTTP 响应。 */
+    private java.util.concurrent.CompletableFuture<HttpResponse<String>> StartRequest(
+            String path, String token, String body) {
+        HttpRequest request = HttpRequest.newBuilder(endpoint.resolve("/agent/" + path))
+                .header("Content-Type", "application/json").header("X-API-Key", "caller")
+                .header("Idempotency-Key", token).POST(HttpRequest.BodyPublishers.ofString(body)).build();
+        return client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    /** 并发首次受理时只能创建一个任务，每个 HTTP 请求仍有独立编号。 */
+    @Test
+    void DeduplicatesConcurrentRequests() throws Exception {
+        String body = Body(sessionId, "一次");
+        var left = StartRequest("tasks", "one", body);
+        var right = StartRequest("tasks", "one", body);
+        assertEquals(202, left.get().statusCode());
+        assertEquals(202, right.get().statusCode());
+        JsonNode first = mapper.readTree(left.get().body());
+        JsonNode second = mapper.readTree(right.get().body());
+        assertEquals(first.get("taskId"), second.get("taskId"));
+        assertEquals(first.get("sequenceNo"), second.get("sequenceNo"));
+        assertNotEquals(first.get("traceId"), second.get("traceId"));
+    }
+
+    /** 只在显式授权的测试库中注入事务故障，触发器限定本次随机会话。 */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "AGENT_TEST_FAULTS", matches = "true")
+    void RollsBackSubmissionIfHeadCannotBeUpdated() throws Exception {
+        var jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+        String trigger = "queue_" + sessionId.replace("-", "");
+        jdbc.execute("CREATE TRIGGER " + trigger + " BEFORE UPDATE ON agent_session_queue FOR EACH ROW "
+                + "BEGIN IF NEW.session_id='" + sessionId + "' AND NEW.head_task_id IS NOT NULL "
+                + "THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test'; END IF; END");
+        try {
+            Api("tasks", "caller", "old", Body(sessionId, "不应受理"), 500);
+        } finally {
+            jdbc.execute("DROP TRIGGER " + trigger);
+        }
+        JsonNode first = Api("tasks", "caller", "old", Body(sessionId, "重新受理"), 202);
+        assertEquals(1, first.path("sequenceNo").longValue());
     }
 
     /** 按 exchange 的路径模拟模型或 MCP，整个测试不使用远程连接。 */

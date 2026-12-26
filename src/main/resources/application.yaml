@@ -22,3 +22,5 @@ agent:
   context-tokens: ${AGENT_CONTEXT_TOKENS:8192}
   input-price: ${AGENT_INPUT_PRICE:}
   output-price: ${AGENT_OUTPUT_PRICE:}
+  api-key: ${AGENT_API_KEY:}
+  admin-key: ${AGENT_ADMIN_KEY:}

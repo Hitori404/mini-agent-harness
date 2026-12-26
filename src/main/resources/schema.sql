@@ -20,3 +20,34 @@ CREATE TABLE IF NOT EXISTS agent_turn (
     INDEX agent_turn_history (session_id, turn_id),
     FOREIGN KEY (session_id) REFERENCES agent_session(session_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS agent_task (
+    task_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    session_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    sequence_no BIGINT NOT NULL,
+    idempotency_key VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin,
+    request_json JSON NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    phase VARCHAR(16) NOT NULL DEFAULT 'PREPARE',
+    started BOOLEAN NOT NULL DEFAULT FALSE,
+    checkpoint_json JSON,
+    result_json JSON,
+    retry_count INT NOT NULL DEFAULT 0,
+    next_retry_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    turn_id BIGINT UNIQUE,
+    error_message VARCHAR(256),
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    UNIQUE KEY task_idempotency (session_id, idempotency_key),
+    UNIQUE KEY task_sequence (session_id, sequence_no),
+    INDEX task_due (status, next_retry_at),
+    FOREIGN KEY (turn_id) REFERENCES agent_turn(turn_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS agent_session_queue (
+    session_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    next_sequence BIGINT NOT NULL DEFAULT 1,
+    head_task_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin,
+    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    FOREIGN KEY (head_task_id) REFERENCES agent_task(task_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
