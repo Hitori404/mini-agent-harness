@@ -9,11 +9,13 @@ import java.util.concurrent.TimeoutException;
 /** 一次同步 HTTP 等待。等待截止时只中断查询，执行线程独立运行。 */
 public final class TaskWaiter implements Callable<TaskRecord> {
     private final TaskRepository tasks;
+    private final String caller;
     private volatile TaskRecord latest;
 
-    /** 从受理事务返回的 initial 开始，使用 tasks 查询状态。 */
-    public TaskWaiter(TaskRepository tasks, TaskRecord initial) {
+    /** 从受理事务返回的 initial 开始，使用 tasks 按 caller 的权限查询状态。 */
+    public TaskWaiter(TaskRepository tasks, TaskRecord initial, String caller) {
         this.tasks = tasks;
+        this.caller = caller;
         latest = initial;
     }
 
@@ -44,7 +46,7 @@ public final class TaskWaiter implements Callable<TaskRecord> {
         // 两次查询之间不持有数据库连接，只有本次请求继续等待时才会再次查询。
         while (!Thread.currentThread().isInterrupted()) {
             Thread.sleep(50);
-            TaskRecord current = tasks.Get(latest.taskId());
+            TaskRecord current = tasks.GetOwned(latest.taskId(), caller);
             if (current.Terminal() || "UNKNOWN".equals(current.status())) {
                 return current;
             }

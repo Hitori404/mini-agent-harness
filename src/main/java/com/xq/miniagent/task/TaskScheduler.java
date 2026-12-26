@@ -49,7 +49,7 @@ public class TaskScheduler implements org.springframework.beans.factory.SmartIni
     @Override
     public void afterSingletonsInstantiated() {
         // 每项任务独立提交，恢复期间再次退出也不会重复处理已提交的队首。
-        for (String taskId : recovery.InterruptedTasks()) {
+        for (String taskId : tasks.InterruptedTasks()) {
             recovery.Recover(taskId);
         }
     }
@@ -89,6 +89,9 @@ public class TaskScheduler implements org.springframework.beans.factory.SmartIni
                 RunState state;
                 try {
                     AgentRequest request = mapper.readValue(task.requestJson(), AgentRequest.class);
+                    if (!task.sessionId().equals(request.sessionId())) {
+                        throw new IllegalArgumentException("请求与获准会话不符。");
+                    }
                     state = agent.Resume(request, taskId, new TaskCheckpoints(taskId, journal));
                 } catch (com.xq.miniagent.tool.UnknownToolOutcome failure) {
                     retry.LostTool(task, null);

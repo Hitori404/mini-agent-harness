@@ -21,6 +21,11 @@ CREATE TABLE IF NOT EXISTS agent_turn (
     FOREIGN KEY (session_id) REFERENCES agent_session(session_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS agent_session_owner (
+    session_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    owner_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS agent_task (
     task_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
     submission_trace_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,

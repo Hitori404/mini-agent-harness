@@ -1,5 +1,6 @@
 package com.xq.miniagent.controller;
 
+import com.xq.miniagent.CallerCredentials;
 import com.xq.miniagent.agent.AgentRequest;
 import com.xq.miniagent.task.TaskConflict;
 import com.xq.miniagent.task.TaskWaiter;
@@ -15,8 +16,6 @@ import org.springframework.web.context.annotation.RequestScope;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.NoSuchElementException;
 import java.util.UUID;
 
@@ -30,25 +29,23 @@ public class TaskController {
     private final StepJournal journal;
     private final ResolutionService resolutions;
     private final ObjectMapper mapper;
-    private final String apiKey;
-    private final String adminKey;
+    private final CallerCredentials credentials;
     private final long waitMillis;
     private static final org.slf4j.Logger logger = org.slf4j.LoggerFactory.getLogger(TaskController.class);
 
     /**
      * 注入任务存储 tasks、响应转换器 mapper、步骤记录 journal、核实服务 resolutions。
-     * 分离普通密钥 apiKey 与管理密钥 adminKey，waitMillis 限定同步等待时长。
+     * 由 credentials 区分调用者与管理员，waitMillis 限定同步等待时长。
      */
     public TaskController(TaskRepository tasks, ObjectMapper mapper, StepJournal journal, ResolutionService resolutions,
-                          @Value("${agent.api-key}") String apiKey, @Value("${agent.admin-key}") String adminKey,
+                          CallerCredentials credentials,
                           @Value("${agent.wait-ms:120000}") long waitMillis) {
         this.waitMillis = waitMillis;
         this.tasks = tasks;
         this.journal = journal;
         this.resolutions = resolutions;
         this.mapper = mapper;
-        this.apiKey = apiKey;
-        this.adminKey = adminKey;
+        this.credentials = credentials;
     }
 
     /** 用 credential 校验普通调用权限，按 key 异步受理 request。 */
@@ -56,11 +53,11 @@ public class TaskController {
     public ResponseEntity<?> Submit(@RequestHeader(value = "X-API-Key", defaultValue = "") String credential,
                                     @RequestHeader(value = "Idempotency-Key", required = false) String key,
                                     @RequestBody AgentRequest request) {
-        Authorize(credential, apiKey);
+        String caller = credentials.Authenticate(credential);
         if (key == null) {
             throw new IllegalArgumentException("异步请求需要 Idempotency-Key。");
         }
-        TaskRecord task = Accept(request, key);
+        TaskRecord task = Accept(request, key, caller);
         return ResponseEntity.status(task.Terminal() ? 200 : 202).body(View(task));
     }
 
@@ -68,28 +65,17 @@ public class TaskController {
     @GetMapping("/tasks/{taskId}")
     public ObjectNode Query(@RequestHeader(value = "X-API-Key", defaultValue = "") String credential,
                             @PathVariable String taskId) {
-        Authorize(credential, apiKey);
-        return View(tasks.Get(taskId));
+        return View(tasks.GetOwned(taskId, credentials.Authenticate(credential)));
     }
 
     /** 校验 credential，按执行顺序展示 taskId 的所有尝试。 */
     @GetMapping("/tasks/{taskId}/steps")
     public ObjectNode Steps(@RequestHeader(value = "X-API-Key", defaultValue = "") String credential,
                             @PathVariable String taskId) {
-        Authorize(credential, apiKey);
-        tasks.Get(taskId);
+        tasks.GetOwned(taskId, credentials.Authenticate(credential));
         ObjectNode response = mapper.createObjectNode().put("traceId", traceId).put("taskId", taskId);
         response.set("steps", mapper.valueToTree(journal.Steps(taskId)));
         return response;
-    }
-
-    /** 使用服务端 expected 校验 credential。未配置凭据或两角色密钥相同时禁止访问。 */
-    private void Authorize(String credential, String expected) {
-        if (expected.isBlank() || apiKey.equals(adminKey)
-                || !MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
-                        credential.getBytes(StandardCharsets.UTF_8))) {
-            throw new SecurityException();
-        }
     }
 
     /** 只返回 task 的公开字段，隐藏请求内容和检查点。 */
@@ -130,9 +116,9 @@ public class TaskController {
         return ResponseEntity.status(status).body(mapper.createObjectNode().put("traceId", traceId).put("error", error));
     }
 
-    /** 接收 request 和可选 key，记录本次请求编号到稳定任务编号的对应关系。 */
-    private TaskRecord Accept(AgentRequest request, String key) {
-        TaskRecord task = tasks.Submit(request, key, traceId);
+    /** 以已验证的 caller 接收 request 和可选 key，记录请求编号与任务编号的对应关系。 */
+    private TaskRecord Accept(AgentRequest request, String key, String caller) {
+        TaskRecord task = tasks.Submit(request, key, traceId, caller);
         logger.info("traceId={} taskId={} status={}", traceId, task.taskId(), task.status());
         return task;
     }
@@ -142,10 +128,10 @@ public class TaskController {
     public ResponseEntity<?> Run(@RequestHeader(value = "X-API-Key", defaultValue = "") String credential,
                                  @RequestHeader(value = "Idempotency-Key", required = false) String key,
                                  @RequestBody AgentRequest request) {
-        Authorize(credential, apiKey);
-        TaskRecord task = Accept(request, key);
+        String caller = credentials.Authenticate(credential);
+        TaskRecord task = Accept(request, key, caller);
         boolean alreadyEnded = task.Terminal();
-        task = new TaskWaiter(tasks, task).Await(waitMillis);
+        task = new TaskWaiter(tasks, task, caller).Await(waitMillis);
         int code = task.Terminal() ? 200 : 202;
         if (!alreadyEnded && "FAILED".equals(task.status())) {
             code = "INVALID".equals(task.failureKind()) ? 400 : 502;
@@ -158,11 +144,11 @@ public class TaskController {
     public ObjectNode History(@RequestHeader(value = "X-API-Key", defaultValue = "") String credential,
                               @PathVariable String sessionId, @RequestParam(defaultValue = "0") long after,
                               @RequestParam(defaultValue = "20") int limit) {
-        Authorize(credential, apiKey);
+        String caller = credentials.Authenticate(credential);
         ObjectNode page = mapper.createObjectNode().put("traceId", traceId);
         var items = page.putArray("tasks");
         // 使用单项查询的同一份公开视图，隐藏内部请求和检查点。
-        for (TaskRecord task : tasks.History(sessionId, after, limit)) {
+        for (TaskRecord task : tasks.History(sessionId, after, limit, caller)) {
             items.add(View(task));
         }
         return page;
@@ -172,15 +158,14 @@ public class TaskController {
     @PostMapping("/tasks/{taskId}/cancel")
     public ObjectNode Cancel(@RequestHeader(value = "X-API-Key", defaultValue = "") String credential,
                              @PathVariable String taskId) {
-        Authorize(credential, apiKey);
-        return View(tasks.Cancel(taskId));
+        return View(tasks.Cancel(taskId, credentials.Authenticate(credential)));
     }
 
     /** 只允许管理凭据 credential 提交 taskId 的核实结论 resolution。 */
     @PostMapping("/tasks/{taskId}/resolve")
     public ObjectNode Resolve(@RequestHeader(value = "X-API-Key", defaultValue = "") String credential,
                               @PathVariable String taskId, @RequestBody Resolution resolution) {
-        Authorize(credential, adminKey);
+        credentials.RequireAdmin(credential);
         return View(resolutions.Resolve(taskId, resolution));
     }
 }

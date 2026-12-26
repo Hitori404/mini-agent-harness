@@ -29,10 +29,21 @@ public class ExampleRunResourceProvider implements RunResourceProvider {
         this.objectMapper = objectMapper;
     }
 
+    /** 确认 sessionId 是否已有文件目录。无法确认不存在时按已有目录保护。 */
+    public boolean HasSessionDirectory(String sessionId) {
+        Path directory = workspaceRoot.resolve("sessions").resolve(SessionKey(sessionId));
+        return !java.nio.file.Files.notExists(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+    }
+
+    /** 将区分大小写的 sessionId 转换为同一套目录名。 */
+    private String SessionKey(String sessionId) {
+        return HexFormat.of().formatHex(sessionId.getBytes(StandardCharsets.UTF_8));
+    }
+
     /** 用 sessionId 确定文件目录，读取指定 skill 并返回本次任务的资源。 */
     @Override
     public RunResources Open(String sessionId, String skill) {
-        String sessionKey = HexFormat.of().formatHex(sessionId.getBytes(StandardCharsets.UTF_8));
+        String sessionKey = SessionKey(sessionId);
         Workspace workspace = new Workspace(workspaceRoot, sessionKey);
         McpClient mcpClient = new McpClient(mcpUrl, objectMapper);
         try {

@@ -64,7 +64,9 @@ $env:AGENT_DB_USERNAME = Read-Host 'MySQL 用户名'
 $env:AGENT_DB_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host 'MySQL 密码' -AsSecureString)).Password
 $env:AGENT_MODEL_URL = Read-Host '模型完整 URL'
 $env:AGENT_MODEL_NAME = Read-Host '模型名'
-$env:AGENT_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host '普通调用密钥' -AsSecureString)).Password
+$aliceKey = [System.Net.NetworkCredential]::new('', (Read-Host 'alice 的独立密钥' -AsSecureString)).Password
+$bobKey = [System.Net.NetworkCredential]::new('', (Read-Host 'bob 的独立密钥' -AsSecureString)).Password
+$env:AGENT_CALLERS = "alice=$aliceKey,bob=$bobKey"
 $env:AGENT_ADMIN_KEY = [System.Net.NetworkCredential]::new('', (Read-Host '不同的管理密钥' -AsSecureString)).Password
 $env:AGENT_MODEL_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host '模型密钥' -AsSecureString)).Password
 .\mvnw.cmd package
@@ -74,7 +76,7 @@ java -jar target/mini-agent-harness-0.0.1-SNAPSHOT.jar
 在另一个终端调用本机服务。
 
 ```powershell
-$key = [System.Net.NetworkCredential]::new('', (Read-Host '普通调用密钥' -AsSecureString)).Password
+$key = [System.Net.NetworkCredential]::new('', (Read-Host 'alice 的独立密钥' -AsSecureString)).Password
 $headers = @{'X-API-Key'=$key; 'Idempotency-Key'=[guid]::NewGuid().ToString()}
 $body = @{sessionId='study'; message='请调用时间工具告诉我现在几点'} | ConvertTo-Json
 Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/agent/run' -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($body))
@@ -85,9 +87,25 @@ Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/age
 - `AGENT_CONTEXT_TOKENS` 默认 8192。按每百万 Token 设置 `AGENT_INPUT_PRICE` 和 `AGENT_OUTPUT_PRICE`，缺少任一单价时费用返回 `null`。
 - 服务默认只监听本机。`sessionId` 区分大小写，同一标识可继续对话。原 H2 文件不会自动导入 MySQL。
 
+## 会话归属与旧库升级
+
+同一数据库只运行一个应用进程。通过 `AGENT_CALLERS` 配置一个或多个调用者，格式为 `编号=密钥`，用英文逗号分隔。编号为 1 至 64 个字母、数字、下划线或连字符，区分大小写。每人使用不同的高强度随机密钥，只使用可见 ASCII 字符并避开逗号。更换密钥时保持编号不变，不能把原编号再分配给另一人。管理密钥只用于人工核实。
+
+**升级时必须设置新的个人密钥。** 原 `AGENT_API_KEY` 不再提供访问权限，不能沿用共享密钥作为个人或管理密钥。没有配置个人密钥时，普通接口返回 401，队列不会派发。客户端仍然使用 `X-API-Key`，请求正文无需增加身份字段。
+
+新会话在首次受理成功时绑定调用者。查询、提交和取消别人的任务返回 404，查询别人的历史返回空列表。管理员的核实接口沿用独立凭据。该约束适用于 HTTP 服务，只有受信任的应用代码才能直接使用 Java 接口和工作区。
+
+已有问答、任务、队列或会话文件的旧会话不能由请求自动认领。启动时会新建 `agent_session_owner` 表，未分配或调用者已停用的任务暂停调度。升级时先停止旧进程，备份数据库与工作区。可先用 `--agent.scheduling=false` 启动新版完成建表，再停机，由管理员根据可信的外部记录核对每个会话的归属，逐项写入映射。例如，只有确认原会话 `study` 属于 `alice` 时才执行下面的语句。
+
+```sql
+INSERT INTO agent_session_owner (session_id, owner_id) VALUES ('study', 'alice');
+```
+
+主键冲突时先复核已有记录，避免覆盖已有归属。无法确认的会话保留原状。正常重启后，属于有效调用者的中断任务会进入恢复流程。对旧会话进行迁移时应保持原工作区路径不变。
+
 ## 持久化任务
 
-同一数据库只运行一个应用进程。启动时保留原会话和问答。普通接口使用 `X-API-Key`，管理密钥必须与普通密钥不同。普通密钥是共享凭据，知道其他会话编号的持钥者也可以访问该会话。
+启动时保留原会话和问答。以下操作仅针对本人的会话。
 
 - `POST /agent/run` 允许省略幂等键，每次省略都会创建任务。正常完成返回原有回答和用量，首次等待中遇到参数或上游错误仍返回 400 或 502。
 - `POST /agent/tasks` 接收相同正文，必须提供 `Idempotency-Key`。首次受理返回 202。两种入口在同一会话内共享幂等键，重复提交已结束的任务返回 200，改变消息或技能返回 409。键限 1 至 128 个可见 ASCII 字符。
@@ -118,7 +136,7 @@ Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/age
 
 ## 验证
 
-`.\mvnw.cmd test` 默认运行独立执行测试和 Spring 组装检查。如需运行真实 HTTP 和 MySQL 联调，在同一 MySQL 实例另建专用库并显式设置测试地址。测试沿用上面的用户名和密码，使用本机模拟的模型和 MCP 服务。测试会向测试库写入随机会话。
+`.\mvnw.cmd test` 默认运行直接调用测试、单任务执行器子进程测试和 Spring 组装检查。如需运行真实 HTTP 和 MySQL 联调，在同一 MySQL 实例另建专用库并显式设置测试地址。测试沿用上面的用户名和密码，使用本机模拟的模型和 MCP 服务。测试会向测试库写入随机会话。
 
 ```sql
 CREATE DATABASE IF NOT EXISTS mini_agent_harness_test CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;

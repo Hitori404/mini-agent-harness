@@ -83,7 +83,8 @@ class AgentHttpTest implements HttpHandler {
         String base = "http://127.0.0.1:" + upstream.getAddress().getPort();
         application = SpringApplication.run(MiniAgentHarnessApplication.class,
                 "--agent.retry-delay-ms=200", "--agent.wait-ms=900", "--agent.scheduling=" + scheduling, "--agent.scan-ms=50",
-                "--server.port=0", "--agent.api-key=caller", "--agent.admin-key=manager", "--spring.datasource.url=" + database,
+                "--server.port=0", "--agent.api-key=old-shared", "--agent.admin-key=manager",
+                "--agent.callers=alice=caller,bob=visitor", "--spring.datasource.url=" + database,
                 "--agent.checkpoint-bytes=" + checkpointBytes,
                 "--agent.workspace=" + workspace, "--agent.model.url=" + base + "/chat",
                 "--agent.model.name=local", "--agent.model.api-key=local", "--agent.mcp-url=" + base + mcpPath);
@@ -221,6 +222,117 @@ class AgentHttpTest implements HttpHandler {
     /** 创建指定会话 id 和消息 message 的请求体。 */
     private String Body(String id, String message) {
         return mapper.createObjectNode().put("sessionId", id).put("message", message).toString();
+    }
+
+    /** 会话归属先于幂等判重和读取。另一用户即使知道任务和请求的全部标识也不能访问。 */
+    @Test
+    void EnforcesOwnershipAcrossAllEndpoints() throws Exception {
+        StopScheduling();
+        String body = Body(sessionId, "仅本人可见");
+        Api("tasks", "old-shared", "same", body, 401);
+        JsonNode first = Api("tasks", "caller", "same", body, 202);
+        String path = "tasks/" + first.path("taskId").stringValue();
+        String history = "sessions/" + sessionId + "/tasks";
+        Api("tasks", "visitor", "same", body, 404);
+        Api("run", "visitor", "same", Body(sessionId, "其他内容"), 404);
+        Api("tasks", "visitor", "new", body.replace("}", ",\"ownerId\":\"alice\"}"), 404);
+        Api(path, "visitor", null, null, 404);
+        Api(path + "/steps", "visitor", null, null, 404);
+        Api(path + "/cancel", "visitor", null, "{}", 404);
+        Api(path + "/resolve", "caller", null, "{}", 401);
+        Api(path + "/resolve", "visitor", null, "{}", 401);
+        Api(path, "manager", null, null, 401);
+        assertTrue(Api(history, "visitor", null, null, 200).path("tasks").isEmpty());
+        assertEquals(1, Api(history, "caller", null, null, 200).path("tasks").size());
+        assertEquals("PENDING", Api(path, "caller", null, null, 200).path("status").stringValue());
+        assertEquals(first.path("taskId"), Api("tasks", "caller", "same", body, 202).path("taskId"));
+        assertEquals(2, Api("tasks", "caller", "new", body, 202).path("sequenceNo").longValue());
+        CancelPending(sessionId);
+        assertEquals(0, requests.get());
+    }
+
+    /** 用旧队列模拟升级前已受理但归属不明的任务，只有管理员核对后才允许执行。 */
+    @Test
+    void PausesUnassignedSessionBeforeDispatch() throws Exception {
+        StopScheduling();
+        String body = Body(sessionId, "旧任务");
+        JsonNode pending = Api("tasks", "caller", "old", body, 202);
+        var jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+        jdbc.update("UPDATE agent_session_owner SET owner_id=NULL WHERE session_id=?", sessionId);
+        Restart();
+        Api("tasks", "visitor", "old", body, 404);
+        Api("tasks/" + pending.path("taskId").stringValue(), "caller", null, null, 404);
+        Run(sessionId.toLowerCase(), "可执行", null, 200);
+        assertEquals(1, requests.get());
+        assertEquals(1, released);
+        application.getBean(org.springframework.jdbc.core.JdbcTemplate.class).update(
+                "UPDATE agent_session_owner SET owner_id='alice' WHERE session_id=?", sessionId);
+        Await(pending, "SUCCEEDED");
+        assertEquals(2, requests.get());
+    }
+
+    /** 两名调用者同时首次提交时，只有一人能继续读取和撤销该任务。 */
+    @Test
+    void AssignsANewSessionToOnlyOneCaller() throws Exception {
+        StopScheduling();
+        String body = Body(sessionId, "同时受理");
+        var first = StartRequest("tasks", "key", body);
+        var second = client.sendAsync(Request("tasks", "visitor", "key", body), HttpResponse.BodyHandlers.ofString());
+        var left = first.get();
+        var right = second.get();
+        boolean aliceWon = left.statusCode() == 202;
+        assertEquals(202, aliceWon ? left.statusCode() : right.statusCode());
+        assertEquals(404, aliceWon ? right.statusCode() : left.statusCode());
+        String owner = aliceWon ? "caller" : "visitor";
+        String other = aliceWon ? "visitor" : "caller";
+        JsonNode accepted = mapper.readTree(aliceWon ? left.body() : right.body());
+        String path = "tasks/" + accepted.path("taskId").stringValue();
+        assertEquals(1, accepted.path("sequenceNo").longValue());
+        Api(path, other, null, null, 404);
+        Api(path + "/cancel", other, null, "{}", 404);
+        assertEquals("CANCELLED", Api(path + "/cancel", owner, null, "{}", 200).path("status").stringValue());
+        assertEquals(0, requests.get());
+    }
+
+    /** 仅存文件的旧会话不可自动认领。两个合法会话使用同名文件时返回各自的内容和历史。 */
+    @Test
+    void ScopesFilesAndConversationBeforeRunningTools() throws Exception {
+        String legacy = "Old-" + sessionId;
+        String directory = java.util.HexFormat.of().formatHex(legacy.getBytes(StandardCharsets.UTF_8));
+        Files.writeString(Files.createDirectories(workspace.resolve("sessions").resolve(directory)).resolve("a.txt"), "旧资料");
+        Api("run", "visitor", null, Body(legacy, "读取"), 404);
+        assertEquals(0, requests.get());
+        String write = """
+                {"choices":[{"message":{"role":"assistant","tool_calls":[
+                {"id":"w","type":"function","function":{"name":"write_file","arguments":"{\\"path\\":\\"a.txt\\",\\"content\\":\\"%s\\"}"}}
+                ]}}]}
+                """;
+        String read = """
+                {"choices":[{"message":{"role":"assistant","tool_calls":[
+                {"id":"r","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":\\"a.txt\\"}"}}
+                ]}}]}
+                """;
+        pendingCalls = write.formatted("甲文件");
+        String firstBody = Body(sessionId, "记住：甲记忆");
+        JsonNode first = Api("run", "caller", "same", firstBody, 200);
+        Api("run", "visitor", "same", firstBody, 404);
+        Api("tasks/" + first.path("taskId").stringValue(), "visitor", null, null, 404);
+        assertEquals(2, requests.get());
+        String other = sessionId.toLowerCase();
+        pendingCalls = write.formatted("乙文件");
+        Api("run", "visitor", "same", Body(other, "记住：乙记忆"), 200);
+        Restart();
+        pendingCalls = read;
+        Api("run", "visitor", null, Body(other, "读文件"), 200);
+        assertTrue(lastInput.toString().contains("乙记忆"));
+        assertFalse(lastInput.toString().contains("甲记忆"));
+        assertTrue(lastInput.toString().contains("乙文件"));
+        pendingCalls = read;
+        Run(sessionId, "读文件", null, 200);
+        assertTrue(lastInput.toString().contains("甲记忆"));
+        assertFalse(lastInput.toString().contains("乙记忆"));
+        assertTrue(lastInput.toString().contains("甲文件"));
+        assertEquals(8, requests.get());
     }
 
     /** 只有授权的新请求占用序号。重复请求沿用任务编号，冲突和无凭据请求均不改变队列。 */
@@ -994,12 +1106,12 @@ class AgentHttpTest implements HttpHandler {
         assertEquals(1, writes.get());
     }
 
-    /** 检查开启调度前创建的五张表与受理、问答和尝试唯一性。 */
+    /** 检查开启调度前创建的六张表与受理、问答和尝试唯一性。 */
     private void CheckSchema() {
         var jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
-        assertEquals(5, jdbc.queryForObject("""
+        assertEquals(6, jdbc.queryForObject("""
                 SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()
-                AND table_name IN ('agent_session','agent_turn','agent_task','agent_task_step','agent_session_queue')
+                AND table_name IN ('agent_session','agent_turn','agent_task','agent_task_step','agent_session_queue','agent_session_owner')
                 """, Integer.class));
         var keys = jdbc.queryForList("""
                 SELECT GROUP_CONCAT(column_name ORDER BY seq_in_index) FROM information_schema.statistics
@@ -1039,6 +1151,11 @@ class AgentHttpTest implements HttpHandler {
                 """, sessionId);
         StartApplication();
         CheckSchema();
+        Run(sessionId, "新问题", null, 404);
+        Api("tasks", "visitor", "old", Body(sessionId, "认领历史"), 404);
+        assertEquals(0, requests.get());
+        jdbc.update("INSERT INTO agent_session_owner(session_id,owner_id) VALUES(?,'alice')", sessionId);
+        Api("run", "visitor", null, Body(sessionId, "读取历史"), 404);
         JsonNode current = Run(sessionId, "新问题", null, 200);
         assertTrue(lastInput.toString().contains("旧记忆"));
         assertTrue(lastInput.toString().contains("原回答"));
@@ -1120,7 +1237,7 @@ class AgentHttpTest implements HttpHandler {
     void RejectsCredentialEchoes() throws Exception {
         var jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
         // 逐一验证含上下文的短密钥和未经许可的认证头。
-        for (String text : java.util.List.of("echo local value", "X-API-Key: leaked")) {
+        for (String text : java.util.List.of("echo local value", "X-API-Key: leaked", "echo visitor value")) {
             pendingCalls = """
                     {"choices":[{"message":{"role":"assistant","content":"%s"}}]}
                     """.formatted(text);

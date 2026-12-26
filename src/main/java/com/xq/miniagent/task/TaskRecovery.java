@@ -6,7 +6,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
-import java.util.List;
 
 /** 只在单实例启动时核对上次停机留下的执行记录，不处理等待重试和待核实的队首。 */
 @Service
@@ -22,11 +21,6 @@ public class TaskRecovery {
         this.tasks = tasks;
         this.journal = journal;
         this.retry = retry;
-    }
-
-    /** 只选择上次进程已取得执行权的任务编号。 */
-    public List<String> InterruptedTasks() {
-        return jdbc.sql("SELECT task_id FROM agent_task WHERE status='RUNNING'").query(String.class).list();
     }
 
     /** 按 taskId 独立恢复队首，未登记的步骤交给下一次扫描，已登记的无结果尝试按安全性处理。 */

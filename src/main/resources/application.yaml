@@ -23,6 +23,7 @@ agent:
   input-price: ${AGENT_INPUT_PRICE:}
   output-price: ${AGENT_OUTPUT_PRICE:}
   api-key: ${AGENT_API_KEY:}
+  callers: ${AGENT_CALLERS:}
   admin-key: ${AGENT_ADMIN_KEY:}
   scan-ms: ${AGENT_SCAN_MS:1000}
   wait-ms: ${AGENT_WAIT_MS:120000}

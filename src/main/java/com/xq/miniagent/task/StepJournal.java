@@ -1,5 +1,6 @@
 package com.xq.miniagent.task;
 
+import com.xq.miniagent.CallerCredentials;
 import com.xq.miniagent.agent.RunState;
 import com.xq.miniagent.model.ModelReply;
 import org.springframework.beans.factory.annotation.Value;
@@ -19,14 +20,16 @@ public class StepJournal {
     private final ObjectMapper mapper;
     private final int maxBytes;
     private final List<String> secrets;
+    private final CallerCredentials credentials;
 
-    /** 绑定 jdbc、mapper、快照上限 maxBytes 和禁止进入快照的服务凭据。 */
-    public StepJournal(JdbcClient jdbc, ObjectMapper mapper,
+    /** 绑定 jdbc、mapper、快照上限 maxBytes、个人凭据 credentials 和旧密钥 caller、管理 admin、模型 model、数据库 db 凭据。 */
+    public StepJournal(JdbcClient jdbc, ObjectMapper mapper, CallerCredentials credentials,
                        @Value("${agent.checkpoint-bytes:4194304}") int maxBytes,
                        @Value("${agent.api-key}") String caller, @Value("${agent.admin-key}") String admin,
                        @Value("${agent.model.api-key}") String model, @Value("${spring.datasource.password}") String db) {
         this.jdbc = jdbc;
         this.mapper = mapper;
+        this.credentials = credentials;
         this.maxBytes = maxBytes;
         secrets = List.of(caller, admin, model, db);
     }
@@ -64,6 +67,7 @@ public class StepJournal {
 
     /** 检查快照或核实说明 text，避免服务回显的连接凭据和认证头进入存储。 */
     public void CheckContent(String text) {
+        credentials.CheckContent(text, mapper);
         // 同时检查原始正文和序列化后包含转义字符的密钥。
         for (String secret : secrets) {
             if (!secret.isBlank()) {
