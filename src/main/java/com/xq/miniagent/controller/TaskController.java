@@ -4,6 +4,7 @@ import com.xq.miniagent.agent.AgentRequest;
 import com.xq.miniagent.task.TaskConflict;
 import com.xq.miniagent.task.TaskRecord;
 import com.xq.miniagent.task.TaskRepository;
+import com.xq.miniagent.task.StepJournal;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -23,6 +24,7 @@ import java.util.UUID;
 public class TaskController {
     private final String traceId = UUID.randomUUID().toString();
     private final TaskRepository tasks;
+    private final StepJournal journal;
     private final ObjectMapper mapper;
     private final String apiKey;
     private final String adminKey;
@@ -30,11 +32,12 @@ public class TaskController {
     private static final org.slf4j.Logger logger = org.slf4j.LoggerFactory.getLogger(TaskController.class);
 
     /** 注入任务存储 tasks、响应转换器 mapper 及分离的普通密钥 apiKey 和管理密钥 adminKey。 */
-    public TaskController(TaskRepository tasks, ObjectMapper mapper,
+    public TaskController(TaskRepository tasks, ObjectMapper mapper, StepJournal journal,
                           @Value("${agent.api-key}") String apiKey, @Value("${agent.admin-key}") String adminKey,
                           @Value("${agent.wait-ms:120000}") long waitMillis) {
         this.waitMillis = waitMillis;
         this.tasks = tasks;
+        this.journal = journal;
         this.mapper = mapper;
         this.apiKey = apiKey;
         this.adminKey = adminKey;
@@ -59,6 +62,17 @@ public class TaskController {
                             @PathVariable String taskId) {
         Authorize(credential, apiKey);
         return View(tasks.Get(taskId));
+    }
+
+    /** 校验 credential，按执行顺序展示 taskId 的所有尝试。 */
+    @GetMapping("/tasks/{taskId}/steps")
+    public ObjectNode Steps(@RequestHeader(value = "X-API-Key", defaultValue = "") String credential,
+                            @PathVariable String taskId) {
+        Authorize(credential, apiKey);
+        tasks.Get(taskId);
+        ObjectNode response = mapper.createObjectNode().put("traceId", traceId).put("taskId", taskId);
+        response.set("steps", mapper.valueToTree(journal.Steps(taskId)));
+        return response;
     }
 
     /** 使用服务端 expected 校验 credential。未配置凭据或两角色密钥相同时禁止访问。 */

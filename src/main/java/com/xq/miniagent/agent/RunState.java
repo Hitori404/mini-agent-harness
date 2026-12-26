@@ -18,7 +18,7 @@ import java.util.List;
  * steps 记录已完成的操作，inputTokens、outputTokens 和 estimated 仅累计已收到的回复。
  */
 public record RunState(String taskId, AgentRequest request, AgentOptions options, Phase phase,
-                       int round, int step, boolean started, ContextSnapshot context,
+                       int round, int step, boolean started, int attempt, String operationId, ContextSnapshot context,
                        List<ChatMessage> input, List<ToolDefinition> definitions, ModelReply reply,
                        int nextTool, ToolResult toolResult, List<String> steps,
                        long inputTokens, long outputTokens, boolean estimated) {
@@ -36,7 +36,7 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
     /** 用请求 request、任务 taskId、配置 options、初始现场 context 和工具 definitions 建立第一轮。 */
     static RunState Initial(AgentRequest request, String taskId, AgentOptions options,
                             ContextSnapshot context, List<ToolDefinition> definitions) {
-        return new RunState(taskId, request, options, Phase.CALL_MODEL, 1, 1, false, context,
+        return new RunState(taskId, request, options, Phase.CALL_MODEL, 1, 1, false, 0, null, context,
                 List.of(), definitions, null, 0, null, List.of(), 0, 0, false);
     }
 
@@ -52,7 +52,8 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
 
     /** 保存组装后的现场 snapshot 以及本轮将发出的消息 messages。 */
     RunState Begin(ContextSnapshot snapshot, List<ChatMessage> messages) {
-        return new RunState(taskId, request, options, phase, round, step, true, snapshot,
+        String operation = phase == Phase.EXECUTE_TOOL ? taskId + "-" + step : null;
+        return new RunState(taskId, request, options, phase, round, step, true, attempt + 1, operation, snapshot,
                 messages, definitions, reply, nextTool, null, steps, inputTokens, outputTokens, estimated);
     }
 
@@ -69,7 +70,7 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
         List<String> history = new ArrayList<>(steps);
         history.add("第 " + round + " 轮调用模型");
         try {
-            return new RunState(taskId, request, options, next, round, step + 1, false, conversation.Snapshot(),
+            return new RunState(taskId, request, options, next, round, step + 1, false, 0, null, conversation.Snapshot(),
                     List.of(), definitions, response, 0, null, history, Math.addExact(inputTokens, response.inputTokens()),
                     Math.addExact(outputTokens, response.outputTokens()), estimated || response.estimated());
         } catch (ArithmeticException exception) {
@@ -88,7 +89,7 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
         List<String> history = new ArrayList<>(steps);
         history.add("工具 " + name + (result.success() ? " 成功" : " 失败"));
         return new RunState(taskId, request, options, last ? Phase.CALL_MODEL : Phase.EXECUTE_TOOL,
-                last ? round + 1 : round, step + 1, false, conversation.Snapshot(), List.of(), definitions,
+                last ? round + 1 : round, step + 1, false, 0, null, conversation.Snapshot(), List.of(), definitions,
                 reply, nextTool + 1, result, history, inputTokens, outputTokens, estimated);
     }
 

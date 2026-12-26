@@ -48,6 +48,7 @@ class AgentHttpTest implements HttpHandler {
     private volatile String pauseMessage;
     private boolean scheduling = true;
     private volatile String pendingCalls;
+    private volatile String followingReply;
     private volatile String remoteName;
     private volatile int released;
     private volatile boolean failDiscovery;
@@ -452,6 +453,68 @@ class AgentHttpTest implements HttpHandler {
         }
     }
 
+    /** 同一编号在两个模型轮次中各出现一次，按步骤而非编号合并。 */
+    @Test
+    void RecordsOrderedAttemptsWithoutCredentials() throws Exception {
+        String call = """
+                {"choices":[{"message":{"role":"assistant","tool_calls":[
+                {"id":"a","type":"function","function":{"name":"read_file","arguments":"{}"}}
+                ]}}]}
+                """;
+        pendingCalls = call;
+        followingReply = call;
+        JsonNode task = Run(sessionId, "查两次", null, 200);
+        String path = "tasks/" + task.get("taskId").stringValue() + "/steps";
+        Api(path, "bad", null, null, 401);
+        Api("tasks/missing/steps", "caller", null, null, 404);
+        JsonNode steps = Api(path, "caller", null, null, 200).get("steps");
+        assertEquals(5, steps.size());
+        assertEquals(1, steps.get(1).get("roundNo").intValue());
+        assertEquals(2, steps.get(3).get("roundNo").intValue());
+        assertNotEquals(steps.get(1).get("operationId"), steps.get(3).get("operationId"));
+        assertEquals("a", steps.get(1).get("callId").stringValue());
+        assertEquals("a", steps.get(3).get("callId").stringValue());
+        assertEquals(5, steps.get(4).get("stepNo").intValue());
+        assertFalse(steps.toString().contains("Authorization"));
+        assertFalse(steps.toString().contains("Bearer"));
+    }
+
+    /** 对步骤前后的写入分别注入故障，验证没有越过未提交的检查点。 */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "AGENT_TEST_FAULTS", matches = "true")
+    void StopsAtFailedJournalTransaction() throws Exception {
+        var jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+        String trigger = "step_" + sessionId.replace("-", "");
+        // 第一个任务在登记前停止，第二个任务在取得结果后回滚。
+        for (String action : java.util.List.of("INSERT", "UPDATE")) {
+            String id = sessionId + action;
+            jdbc.execute("CREATE TRIGGER " + trigger + " BEFORE " + action + " ON agent_task_step FOR EACH ROW "
+                    + "BEGIN IF (SELECT session_id FROM agent_task WHERE task_id=NEW.task_id)='" + id + "' "
+                    + "THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test'; END IF; END");
+            try {
+                JsonNode task = Api("tasks", "caller", "test", Body(id, "停止"), 202);
+                Await(task, "RUNNING");
+                application.close();
+                scheduling = false;
+                StartApplication();
+                jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+                JsonNode attempts = Api("tasks/" + task.get("taskId").stringValue() + "/steps", "caller", null, null, 200);
+                int expected = action.equals("INSERT") ? 0 : 1;
+                assertEquals(expected, attempts.path("steps").size());
+                assertEquals(expected, requests.get());
+                assertEquals(expected == 0 ? "PREPARE" : "CALL_MODEL", Await(task, "RUNNING").get("phase").stringValue());
+            } finally {
+                jdbc.execute("DROP TRIGGER " + trigger);
+            }
+            if (action.equals("INSERT")) {
+                application.close();
+                scheduling = true;
+                StartApplication();
+                jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+            }
+        }
+    }
+
     /** 按 exchange 的路径模拟模型或 MCP，整个测试不使用远程连接。 */
     @Override
     public void handle(HttpExchange exchange) throws IOException {
@@ -478,7 +541,8 @@ class AgentHttpTest implements HttpHandler {
                 }
             }
             String reply = pendingCalls;
-            pendingCalls = null;
+            pendingCalls = followingReply;
+            followingReply = null;
             if (reply == null) {
                 reply = """
                         {"choices":[{"message":{"role":"assistant","content":"收到"}}]}

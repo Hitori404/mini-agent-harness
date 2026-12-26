@@ -23,12 +23,15 @@ public class TaskScheduler {
     private static final Logger logger = LoggerFactory.getLogger(TaskScheduler.class);
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
     private final TaskRepository tasks;
+    private final StepJournal journal;
     private final TaskCompletionService completion;
     private final ReActAgent agent;
     private final ObjectMapper mapper;
 
     /** 绑定队列 tasks、最终提交服务 completion、执行器 agent 和请求解码器 mapper。 */
-    public TaskScheduler(TaskRepository tasks, TaskCompletionService completion, ReActAgent agent, ObjectMapper mapper) {
+    public TaskScheduler(TaskRepository tasks, TaskCompletionService completion, ReActAgent agent,
+                         ObjectMapper mapper, StepJournal journal) {
+        this.journal = journal;
         this.tasks = tasks;
         this.completion = completion;
         this.agent = agent;
@@ -70,7 +73,7 @@ public class TaskScheduler {
                 RunState state;
                 try {
                     AgentRequest request = mapper.readValue(task.requestJson(), AgentRequest.class);
-                    state = agent.Resume(request, taskId, null);
+                    state = agent.Resume(request, taskId, new TaskCheckpoints(taskId, journal));
                 } catch (IllegalArgumentException exception) {
                     tasks.Fail(task, "INVALID", "任务参数或技能无效。");
                     return;

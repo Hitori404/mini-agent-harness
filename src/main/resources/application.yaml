@@ -26,3 +26,4 @@ agent:
   admin-key: ${AGENT_ADMIN_KEY:}
   scan-ms: ${AGENT_SCAN_MS:1000}
   wait-ms: ${AGENT_WAIT_MS:120000}
+  checkpoint-bytes: ${AGENT_CHECKPOINT_BYTES:4194304}

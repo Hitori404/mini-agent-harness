@@ -34,7 +34,7 @@ public class TaskCompletionService {
         int count = jdbc.sql("""
                 UPDATE agent_task SET status='SUCCEEDED', phase='FINISH', result_json=?,
                     turn_id=(SELECT turn_id FROM agent_turn WHERE session_id=? AND trace_id=?)
-                WHERE task_id=? AND status='RUNNING'
+                WHERE task_id=? AND status='RUNNING' AND phase='FINISH'
                 """).params(mapper.writeValueAsString(state.Result()), task.sessionId(), task.taskId(), task.taskId())
                 .update();
         if (count != 1) {

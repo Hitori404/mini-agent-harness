@@ -1,0 +1,591 @@
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<div id="mah-lab" lang="zh-CN" aria-label="Mini Agent 任务控制台">
+  <style>
+    #mah-lab {
+      color-scheme:light dark;
+      --paper:light-dark(#fff,#191c24);--rail:light-dark(#f8f9fc,#15171f);--dot:light-dark(#e3e6ee,#303442);
+      --ink:light-dark(#192136,#f0f1fb);--dim:light-dark(#626b80,#adb5c8);--line:light-dark(#e2e6ee,#333744);
+      --indigo:light-dark(#5146d4,#afa8ff);--brand:light-dark(#5548dd,#6759dc);--on:light-dark(#fff,#fff);
+      --blue:light-dark(#2264b6,#8ebdff);--good:light-dark(#08795d,#63d4af);--warm:light-dark(#a25a08,#ffc474);
+      --red:light-dark(#b53b46,#ff97a1);--soft:color-mix(in srgb,var(--indigo) 8%,var(--paper));
+      --ms:"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+      container:mahdemo / inline-size; font:14px/1.55 Inter,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+      text-align:left;color:var(--ink);max-width:1100px;margin:0 auto;font-variant-numeric:tabular-nums;
+    }
+    #mah-lab *{box-sizing:border-box}
+    #mah-lab :where(h1,h2,h3,p,ol,ul){margin:0;padding:0}
+    #mah-lab button,#mah-lab input,#mah-lab select,#mah-lab textarea{font:inherit;color:inherit;max-width:100%;min-width:0}
+    #mah-lab button{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:0;background:none;border-radius:7px;padding:7px 10px;font-size:13px;font-weight:500;line-height:1.45;text-align:left}
+    #mah-lab button:not(:disabled):hover{background-color:color-mix(in srgb,var(--indigo) 7%,var(--paper));color:var(--indigo)}
+    #mah-lab button:disabled{opacity:.5}
+    #mah-lab button.solid{background:var(--brand);color:var(--on);padding:8px 13px;box-shadow:0 1px 3px color-mix(in srgb,var(--brand) 20%,transparent)}
+    #mah-lab button.solid:not(:disabled):hover{background:color-mix(in srgb,var(--brand) 90%,#19162b);color:var(--on)}
+    #mah-lab button.rim{border:1px solid var(--line);background:var(--paper);color:var(--ink)}
+    #mah-lab button.danger{color:var(--red)}
+    #mah-lab svg{width:16px;height:16px;flex-shrink:0;display:block}
+    #mah-lab .ma-shell{border:1px solid var(--line);border-radius:15px;overflow:hidden;background:var(--paper);position:relative}
+    #mah-lab .bar,#mah-lab .flex,#mah-lab .together,#mah-lab .cases,#mah-lab .rowline{display:flex;align-items:center;flex-wrap:wrap;gap:9px;min-width:0}
+    #mah-lab .bar,#mah-lab .rowline{justify-content:space-between}
+    #mah-lab .bar{padding:15px 21px;gap:12px}
+    #mah-lab .brand{display:flex;align-items:center;gap:9px;font-size:17px;font-weight:690;letter-spacing:-.5px}
+    #mah-lab .brand svg{width:29px;height:29px;color:var(--brand)}
+    #mah-lab .slash{color:var(--dot);font-size:20px;font-weight:400}
+    #mah-lab .name{font-size:14px;font-weight:600}
+    #mah-lab .muted{color:var(--dim)}
+    #mah-lab .small,#mah-lab small{font-size:12px;color:var(--dim);line-height:1.6}
+    #mah-lab .mono{font:12px/1.55 var(--ms);letter-spacing:0}
+    #mah-lab .sim{display:inline-flex;border-radius:5px;background:var(--soft);color:var(--indigo);padding:2px 7px;gap:4px;font-size:11px;align-items:center;font-weight:550}
+    #mah-lab .role{display:flex;align-items:center;gap:4px;font-size:13px;position:relative;padding:5px 0}
+    #mah-lab .role select{background:transparent;appearance:none;border:0;padding:4px 19px 4px 0;font-size:13px}
+    #mah-lab .role option{background:var(--paper)}
+    #mah-lab .role svg:last-child{position:absolute;right:0;pointer-events:none;width:14px}
+    #mah-lab .cases{border-block:1px solid var(--line);background:var(--rail);gap:4px;padding:10px 18px}
+    #mah-lab .cases>span{margin-right:8px;display:inline-flex;align-items:center;gap:7px}
+    #mah-lab .cases button{color:var(--dim);padding:6px 11px;border:1px solid transparent;font-size:13px}
+    #mah-lab .cases button[aria-pressed=true]{background:var(--paper);color:var(--indigo);border-color:color-mix(in srgb,var(--indigo) 32%,var(--line));box-shadow:0 1px 2px var(--line);font-weight:650}
+    #mah-lab .surface{display:grid;grid-template-columns:clamp(225px,28%,290px) minmax(0,1fr);min-height:518px}
+    #mah-lab .queue{border-right:1px solid var(--line);display:flex;flex-direction:column;background:var(--rail);min-width:0;padding:19px 12px 13px;gap:10px}
+    #mah-lab .queue h2,#mah-lab h3{color:var(--ink);font-size:14px;font-weight:620;line-height:1.55}
+    #mah-lab .queue h2{margin:0 8px 3px}
+    #mah-lab .count{display:inline-block;background:var(--dot);font:12px var(--ms);padding:3px 6px;color:var(--dim);border-radius:6px;margin-left:5px;vertical-align:1px}
+    #mah-lab .group{padding:3px 8px 5px;display:flex;align-items:center;gap:6px;font:12px/1.5 var(--ms);color:var(--dim)}
+    #mah-lab .group svg{width:14px}
+    #mah-lab .group:not(:first-child){margin-top:12px}
+    #mah-lab .group .small{font:11px "Microsoft YaHei",sans-serif;margin-left:auto}
+    #mah-lab .job{display:block;width:100%;border:1px solid transparent;padding:10px 9px;border-radius:9px;margin:2px 0;overflow-wrap:anywhere}
+    #mah-lab .job[aria-current=true]{background:var(--soft);border-color:color-mix(in srgb,var(--indigo) 27%,var(--paper));color:var(--indigo)}
+    #mah-lab .job strong{display:block;font-size:13px;font-weight:550;margin-bottom:6px}
+    #mah-lab .job[aria-current=true] strong{font-weight:650}
+    #mah-lab .job .mono{font-size:11.5px;color:var(--dim)}
+    #mah-lab .workers{border-top:1px solid var(--line);padding:12px 8px 0;margin-top:auto;display:grid;gap:8px}
+    #mah-lab .workers .flex{gap:7px;font-size:12px}
+    #mah-lab .workers .rowline{gap:4px}
+    #mah-lab .tag{color:var(--tone);background:color-mix(in srgb,var(--tone) 9%,var(--paper));display:inline-flex;align-items:center;gap:6px;font-weight:550;font-size:12px;padding:3px 9px;border-radius:20px;white-space:nowrap}
+    #mah-lab .tag.tiny{font-size:11.5px;background:none;padding:0}
+    #mah-lab .tag:before{content:"";background:currentColor;width:6px;height:6px;border-radius:50%;flex:none}
+    #mah-lab .inspect{padding:23px 25px 19px;min-width:0;overflow-wrap:anywhere}
+    #mah-lab .heading{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+    #mah-lab h1{font-size:21px;font-weight:650;line-height:1.45;letter-spacing:-.4px;overflow-wrap:anywhere}
+    #mah-lab .sub{font-size:12px;color:var(--dim);margin:7px 0 14px;gap:9px}
+    #mah-lab .sub span+span:before{content:"·";padding-right:9px;color:var(--dim)}
+    #mah-lab .tabs{display:flex;flex-wrap:wrap;gap:21px;border-bottom:1px solid var(--line)}
+    #mah-lab .tabs button{color:var(--dim);border-radius:0;padding:9px 0 11px;gap:6px;border-bottom:2px solid transparent;margin-bottom:-1px}
+    #mah-lab .tabs button[aria-pressed=true]{border-color:var(--indigo);font-weight:650;color:var(--indigo)}
+    #mah-lab .track{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));padding:23px 4px 20px;margin:17px 0 14px;background-color:var(--rail);background-image:radial-gradient(var(--dot) .85px,transparent .95px);background-size:13px 13px;border-radius:11px;border:1px solid var(--line)}
+    #mah-lab .point{position:relative;display:flex;align-items:center;flex-direction:column;gap:5px;min-width:0;text-align:center}
+    #mah-lab .point:not(:last-child):after{content:"";position:absolute;left:calc(50% + 28px);width:calc(100% - 56px);top:20px;border-top:2px dashed var(--dot)}
+    #mah-lab .point.done:not(:last-child):after{border-top:2px solid color-mix(in srgb,var(--good) 54%,var(--line))}
+    #mah-lab .node{position:relative;border-radius:12px;width:42px;height:42px;display:grid;place-items:center;background:var(--paper);color:var(--tone);border:1px solid var(--line);box-shadow:0 2px 3px color-mix(in srgb,var(--ink) 4%,transparent);margin-bottom:6px}
+    #mah-lab .node>svg{width:21px;height:21px}
+    #mah-lab .node i{position:absolute;right:-6px;bottom:-5px;background:var(--tone);color:var(--on);border:2px solid var(--rail);display:grid;place-items:center;border-radius:50%;height:18px;width:18px}
+    #mah-lab .node i svg{width:10px;height:10px;stroke-width:3}
+    #mah-lab .point.done .node{color:var(--ink)}
+    #mah-lab .point.current .node{border-color:var(--tone);box-shadow:0 0 0 4px color-mix(in srgb,var(--tone) 12%,transparent);background:color-mix(in srgb,var(--tone) 7%,var(--paper))}
+    #mah-lab .point b{font-weight:580;font-size:13px;line-height:1.4}
+    #mah-lab .point small{font-size:11.5px;line-height:1.4;color:var(--dim)}
+    #mah-lab .current small{color:var(--tone);font-weight:550}
+    #mah-lab .notice{background:color-mix(in srgb,var(--tone) 6%,var(--paper));border:1px solid color-mix(in srgb,var(--tone) 23%,var(--paper));border-radius:10px;padding:14px 15px;display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+    #mah-lab .notice .lead{flex:1 1 215px;display:flex;align-items:flex-start;gap:10px}
+    #mah-lab .notice .lead>svg{color:var(--tone);margin-top:2px;width:19px;height:19px}
+    #mah-lab .notice b{color:var(--tone);font-size:14px;font-weight:620}
+    #mah-lab .notice p{font-size:12.5px;line-height:1.65;margin:3px 0 0;color:color-mix(in srgb,var(--dim) 75%,var(--ink))}
+    #mah-lab .notice button{background:var(--paper);border:1px solid color-mix(in srgb,var(--tone) 32%,var(--paper));color:var(--tone);font-weight:600;white-space:nowrap}
+    #mah-lab .facts{display:flex;gap:9px 19px;align-items:center;flex-wrap:wrap;padding:14px 1px 16px;border-bottom:1px solid var(--line);font-size:12px;color:var(--dim)}
+    #mah-lab .facts b{font-weight:600;margin-left:5px;color:var(--ink)}
+    #mah-lab .events{margin-top:14px}
+    #mah-lab .events .rowline{margin-bottom:9px}
+    #mah-lab .event{display:grid;grid-template-columns:62px 8px 1fr;align-items:baseline;gap:10px;font-size:12.5px;line-height:1.55;padding:5px 0}
+    #mah-lab .event time{color:var(--dim);font:11.5px var(--ms)}
+    #mah-lab .event i{background:var(--tone);border-radius:50%;width:6px;height:6px;align-self:start;margin-top:7px}
+    #mah-lab .footer{display:flex;gap:4px;flex-wrap:wrap;margin-top:13px;align-items:center}
+    #mah-lab .footer button{font-size:12px}
+    #mah-lab .log{display:grid;gap:0}
+    #mah-lab .logrow{font-size:13px;padding:12px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+    #mah-lab .codebox{border-radius:9px;border:1px solid var(--line);background:var(--rail);padding:13px 14px;text-align:left;font:12px/1.65 var(--ms);white-space:pre-wrap;overflow-wrap:anywhere;margin:13px 0 5px;color:var(--ink)}
+    #mah-lab #ma-base[inert]{min-height:580px}
+    #mah-lab .popup{position:absolute;inset:0;display:flex;justify-content:center;align-items:flex-start;padding:46px 15px;background:color-mix(in srgb,var(--ink) 18%,transparent);backdrop-filter:blur(3px);z-index:3}
+    #mah-lab .window{width:min(430px,100%);border-radius:14px;padding:19px 21px;box-shadow:0 20px 60px color-mix(in srgb,var(--ink) 16%,transparent);background:var(--paper);border:1px solid var(--line)}
+    #mah-lab .window h2{font-weight:650;font-size:17px}
+    #mah-lab .field{display:grid;gap:5px;font-size:13px;margin-top:13px;text-align:left}
+    #mah-lab .field input,#mah-lab .field select,#mah-lab .field textarea{background:var(--paper);width:100%;border:1px solid var(--line);padding:8px 10px;border-radius:8px;font-size:14px}
+    #mah-lab .field textarea{resize:vertical;min-height:72px}
+    #mah-lab .window .footer{justify-content:flex-end;margin-top:19px}
+    #mah-lab .window .footer button{font-size:13px}
+    #mah-lab .window .error{font-size:12px;color:var(--red);margin-top:6px}
+    #mah-lab .tick{animation:mah-spin 1.5s linear infinite}
+    @keyframes mah-spin{to{transform:rotate(360deg)}}
+    @container mahdemo (max-width:790px){
+      #mah-lab .inspect{padding:18px 16px}
+      #mah-lab .surface{grid-template-columns:205px minmax(0,1fr)}
+      #mah-lab .queue{padding:17px 8px 12px}
+      #mah-lab .cases{padding:9px 11px}
+      #mah-lab .cases button{padding:6px 8px}
+      #mah-lab .bar{padding:13px 15px}
+      #mah-lab .facts{gap:8px 13px}
+      #mah-lab h1{font-size:19px}
+    }
+    @container mahdemo (max-width:645px){
+      #mah-lab .surface{display:flex;flex-direction:column}
+      #mah-lab .queue{border:0;border-top:1px solid var(--line);order:2;padding:14px}
+      #mah-lab .queue h2{margin-bottom:0}
+      #mah-lab .job{padding:10px}
+      #mah-lab .job strong{font-size:14px}
+      #mah-lab .cases>span,#mah-lab .name,#mah-lab .slash{display:none}
+      #mah-lab .cases{display:grid;grid-template-columns:repeat(5,1fr);padding:9px 8px;gap:2px}
+      #mah-lab .cases button{padding:6px 1px;font-size:12px;text-align:center}
+      #mah-lab .bar{gap:8px;flex-wrap:wrap}
+      #mah-lab .notice{padding:12px}
+      #mah-lab .popup{padding:15px 9px}
+      #mah-lab .window{padding:14px}
+      #mah-lab .inspect{padding:16px 14px}
+      #mah-lab .point b{font-size:12px}
+      #mah-lab .tabs{gap:15px}
+    }
+    @container mahdemo (max-width:410px){
+      #mah-lab .bar{padding:12px}
+      #mah-lab .bar>.flex{width:100%;justify-content:space-between}
+      #mah-lab .track{grid-template-columns:1fr;gap:13px;padding:15px}
+      #mah-lab .point{flex-direction:row;gap:12px}
+      #mah-lab .point small{margin-left:auto}
+      #mah-lab .node{width:33px;height:33px;margin:0;border-radius:9px}
+      #mah-lab .node>svg{width:17px;height:17px}
+      #mah-lab .point:not(:last-child):after{border:0;border-left:1px dashed var(--dim);height:9px;top:36px;left:16px;width:0}
+      #mah-lab .tabs{gap:12px}
+      #mah-lab .tabs button{font-size:12px;gap:4px}
+      #mah-lab .tabs button svg{width:13px}
+      #mah-lab .sub{gap:5px}
+      #mah-lab .sub span+span:before{padding-right:5px}
+    }
+    @media (pointer:coarse){
+      #mah-lab button,#mah-lab select{min-height:44px}
+      #mah-lab .field input,#mah-lab .field select,#mah-lab .field textarea{font-size:16px}
+    }
+    @media (prefers-reduced-motion:reduce){#mah-lab .tick{animation:none}}
+  </style>
+  <div class="ma-shell">
+    <div id="ma-base">
+      <header class="bar">
+        <div class="flex">
+          <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="currentColor"/><path d="m6 11 10-5 10 5-10 5z" fill="var(--on)"/><path d="m6 16 10 5 10-5M6 21l10 5 10-5" stroke="var(--on)" stroke-linejoin="round" stroke-linecap="round" stroke-width="2.2" fill="none"/></svg>Mini Agent</div>
+          <span class="slash">/</span><span class="name">任务控制台</span><span class="sim">本地模拟</span>
+        </div>
+        <div class="flex">
+          <label class="role" id="ma-role"></label>
+          <button type="button" data-act="new" class="solid cursor-interaction" id="ma-new">＋ 新建任务</button>
+        </div>
+      </header>
+      <div class="cases" id="ma-cases" aria-label="演示场景"></div>
+      <div class="surface">
+        <aside class="queue" id="ma-queue" aria-label="会话队列"></aside>
+        <section class="inspect" id="ma-inspect" aria-label="任务详情"></section>
+      </div>
+    </div>
+    <div id="ma-modal"></div>
+    <div aria-live="polite" id="ma-live" style="position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden"></div>
+  </div>
+</div>
+<script>
+(() => {
+  "use strict";
+  const root = document.getElementById("mah-lab");
+  const el = id => root.querySelector("#ma-" + id);
+  const esc = text => String(text).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;").replaceAll("'","&#39;");
+  const paths = {
+    spark:"M11 3 9 9l-6 2 6 2 2 6 2-6 6-2-6-2z M19 2v5m-2.5-2.5h5M19 16v5m-2.5-2.5h5",
+    file:"M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8M8 17h6",
+    cloud:"M6 17H5a4 4 0 1 1 0-8 7 7 0 0 1 13.6-.8A4.5 4.5 0 0 1 19 17h-1M12 21V11m-4 4 4-4 4 4",
+    answer:"M21 14a3 3 0 0 1-3 3H9l-6 4V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3zM8 8h8M8 12h5",
+    check:"m5 12 4 4L19 6",alert:"M12 8v5m0 3v.4M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20",
+    bang:"M12 5v9m0 4v1",cross:"M6 6 18 18M18 6 6 18",
+    user:"M9 12l2 2 4-5M12 2l8 3v6q0 7-8 11-8-4-8-11V5z",
+    down:"m6 9 6 6 6-6",right:"m9 6 6 6-6 6",next:"M4 12h16m-6-6 6 6-6 6",
+    test:"M9 3v6L3 19q-1 2 2 2h14q3 0 2-2L15 9V3M7 3h10M7 14h10",
+    box:"M3 5h18v6H3zM3 14h18v6H3zM7 8h.5M7 17h.5",
+    folder:"M3 6V4h7l2 3h9v13H3zM3 10h18",
+    flow:"M3 4h6v6H3zM15 14h6v6h-6zM9 7h6q3 0 3 3v4M6 10v5q0 2 3 2h6",
+    db:"M4 6a8 3.5 0 1 0 16 0 8 3.5 0 1 0-16 0v12a8 3.5 0 0 0 16 0V6M4 12a8 3.5 0 0 0 16 0",
+    code:"m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16",
+    redo:"M3 11a9 9 0 1 1 2 7M3 5v6h6",
+    wait:"M12 4a8 8 0 1 1-8 8",clock:"M3 12a9 9 0 1 1 18 0 9 9 0 1 1-18 0M12 7v5l4 2",
+    plus:"M5 12h14M12 5v14"
+  };
+  const icon = name => '<svg aria-hidden="true" class="'+(name==="wait"?"tick":"")+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[name]+'"/></svg>';
+  const btn = (act,title,cls="",attr="") => '<button type="button" class="cursor-interaction '+cls+'" data-act="'+act+'" '+attr+'>'+title+'</button>';
+  const names = {UNKNOWN:"待核实",PENDING:"排队中",RUNNING:"执行中",SUCCEEDED:"已完成",FAILED:"已失败",CANCELLED:"已取消"};
+  const tones = {UNKNOWN:"warm",PENDING:"dim",RUNNING:"indigo",SUCCEEDED:"good",FAILED:"red",CANCELLED:"dim"};
+  const cases = {normal:"顺序执行",dedup:"重复提交",crash:"实例接管",lost:"写入超时",retry:"模型重试"};
+  const phaseNames = ["模型规划","读取笔记","同步计划","生成答复"];
+  const nodeIcons = ["spark","file","cloud","answer"];
+  const done = j => ["SUCCEEDED","FAILED","CANCELLED"].includes(j.status);
+  const tag = (label,color,tiny=false) => '<span class="tag '+(tiny?"tiny":"")+'" style="--tone:var(--'+color+')">'+esc(label)+'</span>';
+  let scene = "lost",jobs = [],selected = 1042,role = "admin",view = "trace",now = 0,seq = 0,tx = 0,offline = false,expanded = false;
+  let modal = "",lastFocus = null,epoch = 0;
+  const schedule = (fn,ms) => {const stamp = epoch;setTimeout(()=>{if(epoch===stamp&&root.isConnected)fn();},ms);};
+  const picked = () => jobs.find(j=>j.id===selected);
+  const stamp = () => {const t=now++;return [14+Math.floor(t/3600),Math.floor(t/60)%60,t%60].map(x=>String(x).padStart(2,"0")).join(":");};
+  const log = (j,text,tone="dim") => j.events.unshift({time:stamp(),text,tone});
+  const announce = msg => el("live").textContent=msg;
+  const taskNo = j => "TSK-"+j.id;
+  const traceNo = () => "tr-"+String(++tx).padStart(5,"0");
+  const ahead = j => jobs.filter(x=>x.session===j.session&&x.position<j.position&&!done(x));
+  const behind = j => jobs.filter(x=>x.session===j.session&&x.position>j.position&&!done(x)).length;
+  function api(j,code,method="POST",path="/agent/tasks",note="") {
+    const row={code,method,path,traceId:traceNo(),status:j.status,note};
+    j.api.unshift(row);
+    return row;
+  }
+  function make(id,session,title,key,position,kind="normal"){
+    const j={id,session,title,key,position,kind,status:"PENDING",at:0,worker:"",lease:0,attempt:1,
+      reads:0,writes:0,events:[],api:[],action:"",busy:false,uncertain:false,explanation:"",duration:[0,0,0,0]};
+    jobs.push(j);
+    api(j,202);
+    log(j,"已受理 · 会话 "+session+" 的第 "+position+" 个任务");
+    return j;
+  }
+  function claim(j,worker){
+    j.worker=worker;j.lease++;j.status="RUNNING";
+    log(j,"实例 "+worker+" 领取任务 · 租约 v"+j.lease,"indigo");
+  }
+  function advance(j){
+    const n=j.at;
+    j.duration[n]=[420,64,318,536][n];
+    if(n===0)log(j,"第 1 轮模型回复已保存 · 2 个工具调用");
+    if(n===1){j.reads++;log(j,"read_file · 已读取 notes.md，检查点已保存","good");}
+    if(n===2){j.writes++;log(j,"MCP · note.create 已写入 1 条记录","good");}
+    j.at++;
+    if(n===3){
+      j.status="SUCCEEDED";j.busy=false;j.action="";
+      log(j,"已提交问答与记忆 · 会话队列已推进","good");
+    }
+  }
+  function queueNext(){
+    for(const j of jobs){
+      if(j.status!=="PENDING"||ahead(j).length||j.action||j.busy)continue;
+      const worker=["A","B"].find(w=>!(offline&&w==="A")&&!jobs.some(x=>x.worker===w&&x.status==="RUNNING"));
+      if(!worker) continue;
+      claim(j,worker);j.busy=true;
+      schedule(()=>run(j),740);
+    }
+  }
+  function run(j){
+    if(j.status!=="RUNNING")return;
+    j.busy=true;
+    advance(j);
+    if(done(j)){
+      queueNext();
+      announce(taskNo(j)+" 已完成");
+    } else schedule(()=>run(j),870);
+    draw();
+    if(!jobs.some(x=>x.busy))save();
+  }
+  function startScene(which){
+    epoch++;scene=which;jobs=[];expanded=false;seq=1043;selected=1042;view="trace";now=32*60;tx=847;
+    offline=false;
+    const old=make(1041,"study","汇总昨天的错题","review-11",11);
+    claim(old,"B");while(old.at<4)advance(old);
+    const side=make(1039,"research","同步文献阅读清单","research-3",3);
+    claim(side,"B");while(side.at<4)advance(side);
+    const j=make(1042,"study","整理并同步本周学习计划","study-week-12",12,which);
+    claim(j,"A");
+    if(which!=="retry")advance(j);
+    if(which==="lost"||which==="crash")advance(j);
+    make(1043,"study","生成明日复习提醒","review-13",13);
+    j.action=which;
+    if(which==="lost"){
+      now+=15;
+      j.status="UNKNOWN";
+      log(j,"note.create 等待 15 秒后超时 · 暂停 study 队列","warm");
+    } else if(which==="crash"){
+      log(j,"检查点 CP-02 已提交 · 下一步同步计划","indigo");
+    } else if(which==="retry"){
+      log(j,"模型请求已发送 · 第 1 轮，第 1 次尝试","indigo");
+    }
+    draw();
+  }
+  function choose(id){
+    selected=id;expanded=false;view="trace";draw();
+    if(root.clientWidth<646)el("inspect").scrollIntoView({block:"nearest"});
+    save();
+  }
+  function repeat(j){
+    const r=api(j,done(j)?200:202,"POST","/agent/tasks","命中原任务");
+    log(j,r.traceId+" · 幂等命中，复用 "+taskNo(j),"indigo");
+    j.explanation="同一个幂等键，"+j.api.filter(x=>x.path==="/agent/tasks"&&x.code!==409).length+" 次提交，只受理 1 个任务。";
+    if(j.action==="dedup")j.action="normal";
+    draw();save();announce(j.explanation);
+  }
+  function execute(j){
+    if(j.busy||done(j))return;
+    if(j.action==="lost"){openModal("resolve");return;}
+    if(j.action==="dedup"){repeat(j);return;}
+    const action=j.action;
+    j.explanation="";j.action="";j.busy=true;
+    if(action==="crash"){
+      offline=true;j.action="expired";
+      log(j,"实例 A 已离线 · 等待租约到期","warm");
+      draw();
+      schedule(()=>{
+        now+=30;j.worker="";j.action="takeover";j.status="PENDING";
+        log(j,"模拟时间快进 30 秒 · v1 到期，检查点完整","warm");
+        draw();
+        schedule(()=>{
+          if(jobs.some(x=>x.worker==="B"&&x.status==="RUNNING")){
+            j.busy=false;j.action="";queueNext();draw();return;
+          }
+          claim(j,"B");j.action="";
+          log(j,"实例 B 复用 CP-02 · 跳过已完成的读取","indigo");
+          log(j,"实例 A 迟到提交 v1 · 已拒绝","warm");
+          offline=false;draw();
+          schedule(()=>run(j),1450);
+        },900);
+      },1200);
+    }else if(action==="retry"){
+      const timeout=()=>{
+        j.status="PENDING";j.action="retrying";j.uncertain=true;
+        const delay=j.attempt===1?2:4;
+        log(j,"第 1 轮 · 尝试 "+j.attempt+" 超时，"+delay+" 秒后重试","warm");
+        now+=delay;draw();
+        schedule(()=>{
+          j.attempt++;claim(j,offline?"B":"A");j.action="";
+          log(j,"第 1 轮 · 尝试 "+j.attempt+"，保留原轮次","indigo");draw();
+          schedule(j.attempt===2?timeout:()=>run(j),720);
+        },delay*340);
+      };timeout();
+    }else{draw();schedule(()=>run(j),680);}
+  }
+  function drawQueue(){
+    let html='<h2>任务队列<span class="count">'+jobs.length+'</span></h2><div>';
+    for(const session of ["study","research"]){
+      const group=jobs.filter(j=>j.session===session).sort((a,b)=>Number(done(a))-Number(done(b))||(done(a)?b.position-a.position:a.position-b.position));
+      html+='<div class="group">'+icon("folder")+session+'<span class="small">'+group.length+' 条</span></div>';
+      for(const j of group){
+        html+=btn("pick",'<strong>'+esc(j.title)+'</strong><span class="rowline"><span class="mono">'+taskNo(j)+'</span>'+tag(names[j.status],tones[j.status],true)+'</span>',"job",'data-id="'+j.id+'" aria-current="'+(j.id===selected)+'"');
+      }
+    }
+    html+='</div><div class="workers"><h3>执行实例</h3>';
+    for(const w of ["A","B"]){
+      const running=jobs.find(j=>j.worker===w&&j.status==="RUNNING");
+      const down=w==="A"&&offline;
+      html+='<div class="rowline"><div class="flex">'+icon("box")+'实例 '+w+'</div>'+tag(down?"离线":running?taskNo(running):"空闲",down?"red":running?"indigo":"good",true)+'</div>';
+    }
+    el("queue").innerHTML=html+"</div>";
+  }
+  function track(j){
+    let html='<div class="track" aria-label="调用路径">';
+    for(let i=0;i<4;i++){
+      const complete=i<j.at;
+      const current=i===j.at&&j.status!=="CANCELLED"&&(j.status!=="PENDING"||j.busy);
+      const tone=complete?"good":current?tones[j.status]:"dim";
+      const note=complete?(j.duration[i]?j.duration[i]+" ms":"已补录"):current?(j.action==="expired"?"租约到期中":j.action==="retrying"?"等待重试":j.status==="UNKNOWN"?"响应超时":names[j.status]):done(j)?"未执行":"等待中";
+      const badge=complete?"check":j.status==="UNKNOWN"?"bang":j.status==="FAILED"?"cross":"";
+      html+='<div class="point '+(complete?"done":current?"current":"")+'" style="--tone:var(--'+tone+')"><div class="node">'+icon(nodeIcons[i])+(badge&&(complete||current)?'<i>'+icon(badge)+'</i>':"")+'</div><b>'+phaseNames[i]+'</b><small>'+note+'</small></div>';
+    }
+    return html+"</div>";
+  }
+  function callout(j){
+    const blocked=behind(j);
+    const admin=role==="admin";
+    if(j.status==="UNKNOWN")return ["warm","alert","远端写入结果待核实","MCP 响应丢失，已暂停自动重试。"+(blocked?"同会话还有 "+blocked+" 个任务等待。":"")+(admin?"":"需管理员处理。"),admin?btn("execute","人工核实"+icon("next")):""];
+    if(j.status==="CANCELLED")return ["dim","cross","任务已取消","任务在首次执行前已退出队列。",""];
+    if(j.status==="FAILED")return ["red","alert","已人工终止","后续任务可以继续执行，已发生的外部操作仍会保留。",""];
+    if(j.explanation&&(j.action==="normal"||done(j)))return ["indigo","check","已复用 "+taskNo(j),j.explanation,j.action==="normal"?btn("execute","继续执行"+icon("next")):btn("api","查看请求"+icon("right"))];
+    if(j.status==="SUCCEEDED"){
+      const details=j.kind==="crash"?"实例 B 从检查点接管，读取和写入各 1 次。":j.kind==="retry"?"首轮请求尝试 3 次，前两次可能产生额外费用。":j.resolution==="success"?"已复用人工补录的结果，未重复写入。":j.resolution==="safe"?"已核实首次未写入，重试成功。":"已完成汇总和同步，问答与记忆已一起提交。";
+      return ["good","check","任务已完成",details,btn("result","查看答复"+icon("right"))];
+    }
+    if(j.action==="expired")return ["warm","clock","实例 A 中断","等待 30 秒租约到期，演示时间已加快。",""];
+    if(j.action==="takeover")return ["indigo","db","租约已过期","队首位置保留，等待实例 B 领取。",""];
+    if(j.action==="retrying")return ["warm","clock","请求超时，等待重试","第 1 轮仍在进行，已尝试 "+j.attempt+" 次。",""];
+    if(j.status==="PENDING"){
+      const first=ahead(j)[0];
+      return ["dim","clock",first?"等待 "+taskNo(first)+" 完成":"等待空闲实例",first?"同一会话按受理顺序执行。":"任务已受理，等待领取。",admin&&!j.lease?btn("cancel","取消任务"):""];
+    }
+    if(j.action==="dedup")return ["indigo","redo","模拟客户端重复提交","复用 Idempotency-Key，观察任务编号和请求编号。",btn("execute","再次提交"+icon("next"))];
+    if(j.action==="crash")return ["indigo","db","检查点 CP-02 已保存","实例 A 已读完笔记，即将同步到远端。",btn("execute","模拟 A 宕机"+icon("next"))];
+    if(j.action==="retry")return ["indigo","clock","第 1 轮模型请求","模拟连续两次超时，第三次请求成功。",btn("execute","模拟超时"+icon("next"))];
+    if(j.busy)return ["indigo","wait","实例 "+j.worker+" · "+phaseNames[j.at],"正在执行第 "+(j.at+1)+" 步，已保存 "+j.at+" 个步骤的结果。",""];
+    return ["indigo","flow","已完成模型规划","任务按队首顺序执行，完成后自动领取后续任务。",btn("execute","继续执行"+icon("next"))];
+  }
+  function trace(j){
+    const [tone,mark,title,detail,action]=callout(j);
+    const msg='<div class="notice" style="--tone:var(--'+tone+')"><div class="lead">'+icon(mark)+'<div><b>'+esc(title)+'</b><p>'+esc(detail)+'</p></div></div>'+action+'</div>';
+    const facts=[["已完成",j.at+" / 4"],["远端写入",j.status==="UNKNOWN"||j.status==="FAILED"?"待核实":j.writes+" 次"],["读取笔记",j.reads+" 次"],["首轮尝试",j.lease?j.attempt+" 次":"0 次"]];
+    const logRows=j.events.slice(0,expanded?j.events.length:3).map(e=>'<div class="event"><time>'+e.time+'</time><i style="--tone:var(--'+e.tone+')"></i><span>'+esc(e.text)+'</span></div>').join("");
+    return track(j)+msg+'<div class="facts">'+facts.map(f=>'<span>'+f[0]+'<b>'+f[1]+'</b></span>').join("")+'</div><div class="events"><div class="rowline"><h3>执行日志</h3>'+(j.events.length>3?btn("expand",expanded?"收起":"全部 "+j.events.length+" 条"+icon("down"),"muted"):"")+'</div>'+logRows+'</div>';
+  }
+  function checkpoint(j){
+    const phase=j.at===4?"FINISH":!j.lease?"PREPARE":j.at===0||j.at===3?"CALL_MODEL":"EXECUTE_TOOL";
+    const data={taskId:taskNo(j),sessionId:j.session,sequenceNo:j.position,status:j.status,phase,workerId:j.worker||null,leaseVersion:j.lease,round:j.lease?(j.at===4||j.at===3&&j.status==="RUNNING"?2:1):0,completedSteps:j.at,completedTools:["read_file","note.create"].slice(0,Math.max(0,j.at-1)),nextTool:done(j)?null:j.at===1?"read_file":j.at===2?"note.create":null,firstRoundAttempts:j.lease?j.attempt:0,uncertainCost:j.uncertain};
+    if(j.at>=2)data.operationId="op-"+j.id+"-03";
+    if(j.resolution)data.manualResolution=j.resolution;
+    return '<div class="logrow rowline"><h3>'+(j.lease?"当前检查点 · CP-0"+j.at:"尚未执行")+'</h3><span class="small">现场摘要</span></div><pre class="codebox">'+esc(JSON.stringify(data,null,2))+'</pre>';
+  }
+  function apiLog(j){
+    let text='<div class="logrow rowline"><h3>请求记录</h3>'+btn("repeat",icon("redo")+"同键重发","rim")+'</div><div class="small" style="margin-top:12px">Idempotency-Key · <span class="mono">'+esc(j.key)+'</span></div>';
+    for(const row of j.api){
+      text+='<div class="logrow"><div class="rowline"><span class="mono">'+esc(row.method+" "+row.path)+'</span>'+tag("HTTP "+row.code,row.code===409?"red":"good")+'</div><div class="mono muted" style="margin-top:6px">'+row.traceId+' · '+taskNo(j)+' · '+row.status+'</div><div class="small">'+esc(row.note)+'</div></div>';
+    }
+    return text;
+  }
+  function draw(){
+    const focus=document.activeElement;
+    const action=focus?.dataset?.act;
+    const target=focus?.dataset?.id;
+    el("cases").innerHTML='<span class="small">'+icon("test")+'演示场景</span>'+Object.entries(cases).map(([k,v])=>btn("scene",v,"",'data-id="'+k+'" aria-pressed="'+(scene===k)+'"')).join("");
+    const j=picked();
+    drawQueue();
+    const tabs=[["trace","flow","执行过程"],["cp","db","检查点"],["api","code","接口记录"]];
+    el("inspect").innerHTML='<div class="heading"><h1>'+esc(j.title)+'</h1>'+tag(names[j.status],tones[j.status])+'</div>'+
+      '<div class="flex sub"><span class="mono">'+taskNo(j)+'</span><span>'+j.session+' / #'+j.position+'</span><span>'+(j.worker?"实例 "+j.worker+" · 租约 v"+j.lease:"尚未领取")+'</span></div>'+
+      '<nav class="tabs" aria-label="详情视图">'+tabs.map(t=>btn("tab",icon(t[1])+t[2],"",'data-id="'+t[0]+'" aria-pressed="'+(view===t[0])+'"')).join("")+'</nav>'+
+      (view==="trace"?trace(j):view==="cp"?checkpoint(j):apiLog(j))+
+      (view==="api"?"":'<div class="footer">'+btn("repeat",icon("redo")+"同键重发","rim")+btn("edit","修改后重发","muted")+(j.status==="PENDING"&&ahead(j).length?btn("head","查看队首"+icon("right"),"muted"):"")+'</div>');
+    if(action&&!focus.isConnected){
+      const next=Array.from(root.querySelectorAll("[data-act]")).find(x=>x.dataset.act===action&&x.dataset.id===target);
+      if(next)next.focus({preventScroll:true});
+    }
+  }
+  function openModal(kind){
+    const j=picked();
+    if((kind==="cancel"||kind==="resolve")&&role!=="admin")return;
+    lastFocus=document.activeElement;
+    modal=kind;
+    let title="",body="",actions="";
+    const close=btn("close","返回","rim");
+    if(kind==="new"||kind==="edit"){
+      const edit=kind==="edit";
+      title=edit?"修改后重发":"新建任务";
+      const session=edit?j.session:"study";
+      body='<label class="field">会话<select name="session">'+["study","research"].map(x=>'<option '+(x===session?"selected":"")+'>'+x+'</option>').join("")+'</select></label>'+
+        '<label class="field">任务描述<textarea name="message" rows="2" maxlength="80" required>'+esc(edit?j.title+"（更新）":"整理本次复习笔记并同步到云端")+'</textarea></label>'+
+        '<label class="field">幂等键 · Idempotency-Key<input name="key" required maxlength="64" value="'+esc(edit?j.key:"note-"+(seq+1))+'"></label>'+
+        '<div class="small" style="margin-top:10px">模拟流程 · 模型规划 → 读取笔记 → 同步计划 → 生成答复</div>';
+      actions=close+btn("submit","提交任务"+icon("next"),"solid");
+    }else if(kind==="resolve"){
+      title="人工核实";
+      body='<div class="small">'+taskNo(j)+' · note.create · op-'+j.id+'-03</div>'+
+        '<label class="field">模拟远端核查结果<select id="ma-evidence" name="evidence"><option value="success">已找到记录，写入成功</option><option value="safe">未写入，且原执行已停止</option></select></label>'+
+        '<div id="ma-record" class="codebox"></div>'+
+        '<label class="field">处理原因<input name="reason" required maxlength="80" value="已核对远端记录与执行状态"></label>'+
+        '<div id="ma-consequence" class="small" style="margin-top:10px"></div>';
+      actions=btn("stop","终止任务","danger")+close+btn("confirm","补录并继续","solid");
+    }else if(kind==="cancel"){
+      title="取消排队任务";
+      body='<div class="codebox">'+esc(taskNo(j)+" · "+j.title)+'</div><div class="small">取消后，该任务将退出会话队列。</div>';
+      actions=close+btn("confirmCancel","确认取消","solid");
+    }else{
+      title="最终答复";
+      body='<div class="small">'+taskNo(j)+' · '+j.session+'</div><div class="logrow">'+esc(j.title)+'</div>'+
+        '<div style="padding:13px 0;line-height:1.9">'+(j.id===1042?"本周学习计划已同步到笔记。<br>周一到周三复习 Java 并发与线程池。<br>周四到周五练习 MySQL 事务与锁。<br>周末用一次双实例故障演练检验恢复流程。":"已整理 notes.md 中的主要内容，并同步到远端笔记。")+'</div>'+
+        '<div class="small">模拟答复 · 写入 '+j.writes+' 次 · 成功问答 1 条</div>';
+      actions=btn("close","完成","solid");
+    }
+    el("base").inert=true;
+    el("modal").innerHTML='<div class="popup"><section class="window" aria-labelledby="ma-dialog-title" role="dialog" aria-modal="true"><div class="rowline"><h2 id="ma-dialog-title">'+title+'</h2>'+btn("close",icon("cross"),"muted",'aria-label="关闭"')+'</div>'+body+'<div class="error" id="ma-error" role="alert"></div><div class="footer">'+actions+'</div></section></div>';
+    if(kind==="resolve")evidence();
+    const control=el("modal").querySelector("select,textarea,input")||el("modal").querySelector("button");
+    control.focus({preventScroll:true});
+    if(root.clientWidth<646)el("modal").querySelector(".window").scrollIntoView({block:"nearest"});
+  }
+  function evidence(){
+    const success=el("evidence").value==="success";
+    el("record").textContent=success?"note-3201 · 已写入 1 条 · 版本 v1":"无匹配记录 · 写入 0 条 · 旧实例已停止";
+    el("consequence").textContent=success?"补录这次调用的结果，从生成答复继续。":"复用原操作编号，重新执行同步步骤。";
+    el("modal").querySelector('[data-act="confirm"]').textContent=success?"补录并继续":"确认安全重试";
+  }
+  function closeModal(){
+    modal="";el("modal").replaceChildren();el("base").inert=false;
+    if(lastFocus?.isConnected)lastFocus.focus({preventScroll:true});
+  }
+  function processResolution(stop){
+    const j=picked();
+    if(j.status!=="UNKNOWN"||role!=="admin")return;
+    const reason=el("modal").querySelector('[name="reason"]').value.trim();
+    if(!reason){el("error").textContent="请填写核实原因。";return;}
+    const success=el("evidence").value==="success";
+    j.writes=success?1:0;
+    j.resolution=stop?"stop":success?"success":"safe";
+    j.action="";j.explanation="";
+    j.status=stop?"FAILED":"PENDING";
+    if(!stop&&success)j.at=3;
+    const result=stop?"终止任务":success?"已补录 note-3201，跳过再次写入":"核实未写入，原操作将安全重试";
+    log(j,"管理员 · "+result,stop?"red":"good");
+    api(j,200,"POST","/agent/tasks/"+taskNo(j)+"/resolve",result+" · "+reason);
+    closeModal();queueNext();draw();announce(result);
+    if(!jobs.some(x=>x.busy))save();
+  }
+  function submit(){
+    const get=name=>el("modal").querySelector('[name="'+name+'"]').value.trim();
+    const session=get("session"),title=get("message"),key=get("key");
+    if(!title||!key){el("error").textContent="400 · 请填写任务描述和幂等键。";return;}
+    const old=jobs.find(j=>j.session===session&&j.key===key);
+    if(old&&old.title!==title){
+      api(old,409,"POST","/agent/tasks","同键内容冲突，原任务未改变");
+      el("error").textContent="409 · 此键已绑定 "+taskNo(old)+"，请更换幂等键或使用原来的任务描述。";
+      draw();return;
+    }
+    closeModal();
+    if(old){
+      selected=old.id;expanded=false;view="api";repeat(old);return;
+    }
+    const position=Math.max(...jobs.filter(x=>x.session===session).map(x=>x.position))+1;
+    const j=make(++seq,session,title,key,position);
+    queueNext();choose(j.id);announce(taskNo(j)+" 已受理");
+  }
+  function save(){
+    if(!window.openai?.setWidgetState||jobs.some(x=>x.busy))return;
+    const j=picked();
+    const privateContent={version:1,scene,role,selected,view,expanded,now,tx,seq,jobs};
+    if(new TextEncoder().encode(JSON.stringify(privateContent)).length>13800)return;
+    const payload={modelContent:{scenario:cases[scene],simulated:true,status:j.status,step:j.at},privateContent};
+    const saved=window.openai.setWidgetState(payload);
+    if(saved?.catch)saved.catch(()=>{});
+  }
+  function restore(state){
+    const s=state?.privateContent;
+    if(s?.version!==1||!Object.hasOwn(cases,s.scene)||!Array.isArray(s.jobs)||!s.jobs.some(x=>x?.id===s.selected))return false;
+    if(!s.jobs.every(j=>Number.isInteger(j.id)&&Number.isInteger(j.position)&&Number.isInteger(j.at)&&j.at>=0&&j.at<=4&&["study","research"].includes(j.session)&&Object.hasOwn(names,j.status)&&["","A","B"].includes(j.worker)&&Number.isInteger(j.lease)&&Number.isInteger(j.attempt)&&Number.isInteger(j.reads)&&Number.isInteger(j.writes)&&Array.isArray(j.duration)&&j.duration.every(Number.isFinite)&&Array.isArray(j.events)&&j.events.every(e=>typeof e.time==="string"&&/^\d\d:\d\d:\d\d$/.test(e.time)&&["dim","good","warm","red","indigo"].includes(e.tone))&&Array.isArray(j.api)&&j.api.every(r=>/^tr-\d+$/.test(r.traceId)&&Object.hasOwn(names,r.status))&&!j.busy))return false;
+    if(![s.now,s.tx,s.seq].every(Number.isSafeInteger))return false;
+    epoch++;jobs=JSON.parse(JSON.stringify(s.jobs));scene=s.scene;role=s.role==="admin"?"admin":"user";
+    selected=s.selected;view=["trace","cp","api"].includes(s.view)?s.view:"trace";expanded=!!s.expanded;
+    now=s.now;tx=s.tx;seq=s.seq;offline=false;
+    el("role").querySelector("select").value=role;draw();return true;
+  }
+  el("role").innerHTML=icon("user")+'<select class="cursor-interaction" aria-label="切换模拟身份"><option value="admin">管理员</option><option value="user">普通用户</option></select>'+icon("down");
+  el("new").innerHTML=icon("plus")+"新建任务";
+  root.addEventListener("click",event=>{
+    const b=event.target.closest("button");
+    if(!b||!root.contains(b))return;
+    const a=b.dataset.act,id=b.dataset.id,j=picked();
+    if(a==="scene"){closeModal();startScene(id);save();announce(cases[id]+" 已载入");}
+    if(a==="pick")choose(Number(id));
+    if(a==="head"&&ahead(j).length)choose(ahead(j)[0].id);
+    if(a==="tab"||a==="api"){view=id||"api";draw();save();}
+    if(a==="expand"){expanded=!expanded;draw();save();}
+    if(a==="execute")execute(j);
+    if(a==="repeat"){view="api";repeat(j);}
+    if(["new","edit","cancel","result"].includes(a))openModal(a);
+    if(a==="close")closeModal();
+    if(a==="submit")submit();
+    if(a==="confirm"||a==="stop")processResolution(a==="stop");
+    if(a==="confirmCancel"){
+      if(role==="admin"&&j.status==="PENDING"&&!j.lease){
+        j.status="CANCELLED";log(j,"管理员取消了尚未执行的任务");
+        api(j,200,"POST","/agent/tasks/"+taskNo(j)+"/cancel");
+        announce("任务已取消");
+      }
+      closeModal();queueNext();draw();save();
+    }
+  });
+  root.addEventListener("change",event=>{
+    if(event.target===el("evidence"))evidence();
+    if(el("role").contains(event.target)){role=event.target.value;draw();save();announce(role==="admin"?"管理员":"普通用户");}
+  });
+  root.addEventListener("keydown",event=>{if(event.key==="Escape"&&modal)closeModal();});
+  window.addEventListener("openai:set_globals",event=>{
+    if(!modal&&!jobs.some(x=>x.busy)&&event.detail?.globals?.widgetState)restore(event.detail.globals.widgetState);
+  });
+  if(!restore(window.openai?.widgetState))startScene("lost");
+})();
+</script>

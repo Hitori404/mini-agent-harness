@@ -122,6 +122,10 @@ public class TaskRepository {
                 UPDATE agent_task SET status='FAILED', failure_kind=?, error_message=? WHERE task_id=? AND status='RUNNING'
                 """).params(kind, reason, task.taskId()).update() == 1) {
             Advance(task);
+            jdbc.sql("""
+                    UPDATE agent_task_step SET status='FAILED',finished_at=CURRENT_TIMESTAMP(6)
+                    WHERE task_id=? AND status='RUNNING'
+                    """).param(task.taskId()).update();
         }
     }
 

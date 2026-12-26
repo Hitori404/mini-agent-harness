@@ -52,3 +52,25 @@ CREATE TABLE IF NOT EXISTS agent_session_queue (
     updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
     FOREIGN KEY (head_task_id) REFERENCES agent_task(task_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS agent_task_step (
+    step_id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    task_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    round_no INT NOT NULL,
+    step_type VARCHAR(16) NOT NULL,
+    step_no INT NOT NULL,
+    attempt_no INT NOT NULL,
+    operation_id VARCHAR(64),
+    call_id TEXT,
+    status VARCHAR(24) NOT NULL,
+    request_json JSON NOT NULL,
+    result_json JSON,
+    input_tokens BIGINT,
+    output_tokens BIGINT,
+    estimated BOOLEAN,
+    unconfirmed_cost BOOLEAN NOT NULL DEFAULT FALSE,
+    started_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    finished_at DATETIME(6),
+    UNIQUE KEY step_attempt (task_id, step_no, attempt_no),
+    FOREIGN KEY (task_id) REFERENCES agent_task(task_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
