@@ -6,6 +6,7 @@ import com.xq.miniagent.agent.CheckpointStore;
 import com.xq.miniagent.agent.ReActAgent;
 import com.xq.miniagent.agent.RunState;
 import com.xq.miniagent.model.ChatModel;
+import com.xq.miniagent.model.TemporaryModelFailure;
 import com.xq.miniagent.session.CompletedTurn;
 import com.xq.miniagent.session.ConversationTurn;
 import com.xq.miniagent.session.SessionMemory;
@@ -48,7 +49,19 @@ public record ExecutorTask(String taskId, String traceId, AgentRequest request, 
     /** 通过 model、受信任的 mcpUrl 和解析器 mapper 从 checkpoints 继续，交回待提交的最终现场。 */
     public RunState Execute(ChatModel model, String mcpUrl, ObjectMapper mapper, CheckpointStore checkpoints) {
         var resources = new ExecutorResources(skillText, tools, mcpTools, mcpUrl, mapper);
-        return new ReActAgent(model, this, resources, options).Resume(request, taskId, checkpoints);
+        try {
+            return new ReActAgent(model, this, resources, options).Resume(request, taskId, checkpoints);
+        } catch (TemporaryModelFailure failure) {
+            // 独立执行器没有调度器结算失败尝试，只更新原现场的费用标记，重试由调用方决定。
+            if (failure.UnconfirmedCost() && checkpoints != null) {
+                RunState state = checkpoints.Load();
+                if (state != null && state.started() && state.phase() == RunState.Phase.CALL_MODEL
+                        && !state.unconfirmedCost()) {
+                    checkpoints.Save(state.WithUnconfirmedCost());
+                }
+            }
+            throw failure;
+        }
     }
 
     /** 只允许加载本任务 sessionId 对应的记忆。 */

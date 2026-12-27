@@ -3,6 +3,7 @@ package com.xq.miniagent.agent;
 import com.xq.miniagent.model.ChatMessage;
 import com.xq.miniagent.model.ChatModel;
 import com.xq.miniagent.model.ModelReply;
+import com.xq.miniagent.model.TemporaryModelFailure;
 import com.xq.miniagent.session.CompletedTurn;
 import com.xq.miniagent.session.ConversationTurn;
 import com.xq.miniagent.session.SessionMemory;
@@ -291,6 +292,41 @@ class AgentRunTest {
         assertEquals(finished, task.Execute(model, "", mapper, checkpoint));
     }
 
+    /** 内存检查点保留超时的计费风险，明确未计费的限流不增加风险，恢复时只累计成功回复。 */
+    @Test
+    void KeepsUnconfirmedCostAcrossExecutorRetries() {
+        AgentRequest request = new AgentRequest("study", "继续", null);
+        var task = new com.xq.miniagent.executor.ExecutorTask("retry", "trace", request, null, null, null,
+                null, null, null);
+        var mapper = new tools.jackson.databind.ObjectMapper();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        int attempt = 0;
+        // 依次模拟限流、超时、再次限流，核对标记只会由未确认费用置位。
+        for (boolean unconfirmedCost : List.of(false, true, false)) {
+            attempt++;
+            model.failure = new TemporaryModelFailure("临时故障", unconfirmedCost);
+            try {
+                task.Execute(model, "", mapper, checkpoint);
+                fail("本次尝试应该中断");
+            } catch (TemporaryModelFailure failure) {
+                assertSame(model.failure, failure);
+            }
+            RunState state = checkpoint.Load();
+            assertEquals(1, state.round());
+            assertEquals(1, state.step());
+            assertEquals(attempt, state.attempt());
+            assertEquals(attempt >= 2, state.unconfirmedCost());
+        }
+        model.failure = null;
+        model.replies.add(new ModelReply(ChatMessage.Text("assistant", "结束"), 23, 5, false));
+        RunState finished = task.Execute(model, "", mapper, checkpoint);
+        assertTrue(finished.unconfirmedCost());
+        assertEquals(23, finished.inputTokens());
+        assertEquals(5, finished.outputTokens());
+        assertFalse(finished.estimated());
+        assertEquals(finished, task.Execute(model, "", mapper, checkpoint));
+    }
+
     /** 在指定步骤模拟进程中断。 */
     private static final class InterruptedRun extends RuntimeException {
     }
@@ -368,12 +404,16 @@ class AgentRunTest {
         final List<ModelReply> replies = new ArrayList<>();
         List<ChatMessage> input;
         List<ToolDefinition> available;
+        TemporaryModelFailure failure;
 
         /** 保存模型收到的 messages 和可用工具 definitions，返回下一条预设回复。 */
         @Override
         public ModelReply Chat(List<ChatMessage> messages, List<ToolDefinition> definitions) {
             input = List.copyOf(messages);
             available = definitions;
+            if (failure != null) {
+                throw failure;
+            }
             return replies.removeFirst();
         }
 

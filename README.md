@@ -8,9 +8,7 @@ Java 21 单 Agent 执行框架。根工程打包一个 Spring Boot 应用，提�
 .\mvnw.cmd package
 ```
 
-单独的核心 JAR 已停止交付。项目内仍可实现 `ChatModel`、`SessionStore` 和 `RunResourceProvider`，再创建 [ReActAgent](src/main/java/com/xq/miniagent/agent/ReActAgent.java)。[AgentRunTest](src/test/java/com/xq/miniagent/agent/AgentRunTest.java) 演示了内存会话、自定义模型和工具。
-
-原来的 `com.xq.miniagent.core` 和 `example` 前缀已移除。启动类和配置类位于根包，接口与实现按功能放在一起。迁移项目内 Java 调用时可使用以下导入。
+项目按功能分包。直接调用时，实现 `ChatModel`、`SessionStore` 和 `RunResourceProvider`，再创建 [ReActAgent](src/main/java/com/xq/miniagent/agent/ReActAgent.java)。[AgentRunTest](src/test/java/com/xq/miniagent/agent/AgentRunTest.java) 演示了如何使用内存会话、自定义模型和工具。
 
 ```java
 import com.xq.miniagent.agent.*;
@@ -28,7 +26,9 @@ AgentResult result = agent.Run(request, UUID.randomUUID().toString());
 
 同一应用共享一个 Agent 实例，按 `sessionId` 继续对话。一次任务最多进行 8 个模型轮次，最后一轮只接受最终回答。同一轮可以有多次请求尝试。每个工具调用按编号接收一个结果，明确的工具失败也会交给模型。任务成功时一起保存记忆和问答。已完成的文件或远程操作不会随数据库事务回滚。
 
-自定义工具通过 `Tool.Definition()` 提供名称、用途和参数结构，通过 `Execute(argumentsJson)` 返回文本。可向模型反馈的参数或操作错误请抛出 `ToolFailure`。其他程序异常将终止任务。
+自定义工具通过 `Tool.Definition()` 提供名称、用途和参数结构，通过 `Execute(argumentsJson)` 返回文本。可向模型反馈的参数或操作错误请抛出 `ToolFailure`。其他执行异常按工具重试安全性处理。
+
+应用分页发现的 MCP 工具和执行器收到的清单共用[工具登记规则](src/main/java/com/xq/miniagent/tool/McpResources.java)。同一端点的原名必须唯一，跨页重复也会在请求模型前被拒绝。不同原名转换为相同模型名称时，保留各自的原名并为别名追加序号。
 
 ## 单独执行一项任务
 
@@ -46,11 +46,11 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 - `taskId`、`traceId`、`request` 必填。可提供 `options`（含 `contextTokens` 和可选单价）、`memory` 和 `recent`（已按顺序筛选的未压缩问答）。指定 `request.skill` 时一同传入 `skillText` 正文，最多 16 KiB。
 - 未指定工具时没有可用工具。本地 `tools` 只支持 `current_time`。需要远端工具时设置 `EXECUTOR_MCP_URL`。由可信启动方核对该服务的原名和参数定义，用 `mcpTools` 仅传入获准的定义，例如 `[{"name":"note.read","description":"读取笔记","parametersJson":"{\"type\":\"object\"}"}]`。执行器只调用指定的原名，不请求完整目录。服务端仍应限制本次任务的权限。
 - 退出码 0 时 `phase` 为 `FINISH`，`result` 包含回答、步骤和用量，`memory` 是待提交记忆。执行器不写问答。失败退出码为 1，返回错误类型、阶段及已有的步骤位置。外部操作可能已生效，不能依据退出码直接重放。
-- [ExecutorTask](src/main/java/com/xq/miniagent/executor/ExecutorTask.java) 可用调用方持有的 `CheckpointStore` 继续同一任务。命令行模式的检查点仅保存在本次进程内。独立验证见 [ExecutorTest](src/test/java/com/xq/miniagent/ExecutorTest.java)。
+- [ExecutorTask](src/main/java/com/xq/miniagent/executor/ExecutorTask.java) 可用调用方持有的 `CheckpointStore` 继续同一任务。若临时故障可能已计费，执行器会在同一次尝试上补存 `unconfirmedCost`，调用方的存储应支持覆盖最新现场。命令行模式的检查点仅保存在本次进程内。独立验证见 [ExecutorTest](src/test/java/com/xq/miniagent/ExecutorTest.java)。
 
 ## 启动示例
 
-准备 MySQL 8.0.19 或更新版本。首次使用先在 MySQL 创建数据库。应用启动时执行[建表脚本](src/main/resources/schema.sql)，连接账户需有建表、外键、查询、插入和更新权限。
+准备 MySQL 8.0.19 或更新版本。首次使用先创建空数据库。应用和集成测试共用一份[建表脚本](src/main/resources/schema.sql)，启动时只创建缺失的表，不自动升级已有表结构。连接账户需有建表、外键、查询、插入和更新权限。
 
 ```sql
 CREATE DATABASE IF NOT EXISTS mini_agent_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
@@ -85,23 +85,17 @@ Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/age
 - 可用 `AGENT_MCP_URL` 配置一个 HTTP MCP 服务。留空时仅启用内置时间、读文件和写文件工具。
 - `AGENT_WORKSPACE` 默认是 `./.mini-agent/workspace`。可选的 `skill` 请求字段指定共享的 `skills/<skill>/SKILL.md`。会话文件分目录存放。
 - `AGENT_CONTEXT_TOKENS` 默认 8192。按每百万 Token 设置 `AGENT_INPUT_PRICE` 和 `AGENT_OUTPUT_PRICE`，缺少任一单价时费用返回 `null`。
-- 服务默认只监听本机。`sessionId` 区分大小写，同一标识可继续对话。原 H2 文件不会自动导入 MySQL。
+- 服务默认只监听本机。`sessionId` 区分大小写，同一标识可继续对话。
 
-## 会话归属与旧库升级
+## 会话归属
 
 同一数据库只运行一个应用进程。通过 `AGENT_CALLERS` 配置一个或多个调用者，格式为 `编号=密钥`，用英文逗号分隔。编号为 1 至 64 个字母、数字、下划线或连字符，区分大小写。每人使用不同的高强度随机密钥，只使用可见 ASCII 字符并避开逗号。更换密钥时保持编号不变，不能把原编号再分配给另一人。管理密钥只用于人工核实。
 
-**升级时必须设置新的个人密钥。** 原 `AGENT_API_KEY` 不再提供访问权限，不能沿用共享密钥作为个人或管理密钥。没有配置个人密钥时，普通接口返回 401，队列不会派发。客户端仍然使用 `X-API-Key`，请求正文无需增加身份字段。
+客户端使用 `X-API-Key` 传入个人密钥。旧的 `AGENT_API_KEY` 不提供访问权限，不能作为个人或管理密钥。没有配置个人密钥时，普通接口返回 401，队列不会派发。
 
 新会话在首次受理成功时绑定调用者。查询、提交和取消别人的任务返回 404，查询别人的历史返回空列表。管理员的核实接口沿用独立凭据。该约束适用于 HTTP 服务，只有受信任的应用代码才能直接使用 Java 接口和工作区。
 
-已有问答、任务、队列或会话文件的旧会话不能由请求自动认领。启动时会新建 `agent_session_owner` 表，未分配或调用者已停用的任务暂停调度。升级时先停止旧进程，备份数据库与工作区。可先用 `--agent.scheduling=false` 启动新版完成建表，再停机，由管理员根据可信的外部记录核对每个会话的归属，逐项写入映射。例如，只有确认原会话 `study` 属于 `alice` 时才执行下面的语句。
-
-```sql
-INSERT INTO agent_session_owner (session_id, owner_id) VALUES ('study', 'alice');
-```
-
-主键冲突时先复核已有记录，避免覆盖已有归属。无法确认的会话保留原状。正常重启后，属于有效调用者的中断任务会进入恢复流程。对旧会话进行迁移时应保持原工作区路径不变。
+已有问答、任务、队列或会话文件的会话不能由请求自动认领。归属未分配或调用者已停用时，任务暂停调度。管理员核实归属后才能在 `agent_session_owner` 中登记调用者。
 
 ## 持久化任务
 
@@ -113,6 +107,7 @@ INSERT INTO agent_session_owner (session_id, owner_id) VALUES ('study', 'alice')
 - `AGENT_WAIT_MS` 默认 120000 毫秒，`AGENT_SCAN_MS` 默认 1000 毫秒。等待结束不影响后台任务。
 - `GET /agent/sessions/{sessionId}/tasks?after=0&limit=20` 按受理序号升序返回 `tasks`。下一页把 after 换成末项的 sequenceNo，limit 范围 1 至 100。
 - `GET /agent/tasks/{taskId}/steps` 按步骤和尝试顺序返回记录。没有收到回复时 Token 数为空，`unconfirmedCost` 表示可能额外计费，`estimated` 表示已收到回复但用量由本地估算。
+- 如果模型回复因检查点超限或包含凭据而被拒收，任务失败，正文不会写入检查点、步骤结果或问答。步骤和任务结果仍保留已知或估算的用量，以及此前未确认的费用标记。
 - `POST /agent/tasks/{taskId}/cancel` 只能取消从未开始过的 PENDING 任务。等待重试时取消会返回 409。
 - `AGENT_MAX_RETRIES` 默认 3，`AGENT_RETRY_DELAY_MS` 默认 2000。首次请求后依次等待 2、4、8 秒。每次外部调用前后保存检查点，`AGENT_CHECKPOINT_BYTES` 默认 4194304 字节，超出限制停止调用。
 
@@ -147,15 +142,10 @@ $env:AGENT_TEST_DB_URL = 'jdbc:mysql://127.0.0.1:3306/mini_agent_harness_test'
 .\mvnw.cmd verify
 ```
 
-故障测试还需要测试账户有 TRIGGER 权限，并设置 `AGENT_TEST_FAULTS=true`。升级测试另外要求一个空库，每次验证换一个空库名。测试会向库中写入原版本的建表脚本和样本，不会清空已有数据库。例如先执行下面的 SQL，再设置两个变量并运行完整验证。
-
-```sql
-CREATE DATABASE mini_agent_harness_test_upgrade_01 CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
-```
+故障测试还需要测试账户有 TRIGGER 权限。沿用同一个专用测试库，设置以下变量后运行完整验证。
 
 ```powershell
 $env:AGENT_TEST_FAULTS = 'true'
-$env:AGENT_TEST_UPGRADE_URL = 'jdbc:mysql://127.0.0.1:3306/mini_agent_harness_test_upgrade_01'
 .\mvnw.cmd verify
 ```
 

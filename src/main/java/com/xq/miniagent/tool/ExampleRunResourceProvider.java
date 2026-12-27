@@ -7,11 +7,8 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Set;
 
 /** 在每次任务内创建独立的工作区和 MCP 客户端。 */
 @Component
@@ -47,80 +44,19 @@ public class ExampleRunResourceProvider implements RunResourceProvider {
         McpClient mcpClient = new McpClient(mcpUrl, objectMapper);
         try {
             ToolArguments arguments = new ToolArguments(objectMapper);
-            List<Tool> tools = new ArrayList<>();
-            tools.add(new CurrentTimeTool(arguments));
-            tools.add(new ReadFileTool(arguments, workspace));
-            tools.add(new WriteFileTool(arguments, workspace));
-            AddRemoteTools(tools, arguments, mcpClient, mcpClient.ListTools());
-            return new Resources(workspace.ReadSkill(skill), List.copyOf(tools), mcpClient);
+            List<Tool> localTools = List.of(new CurrentTimeTool(arguments),
+                    new ReadFileTool(arguments, workspace), new WriteFileTool(arguments, workspace));
+            List<ToolDefinition> remoteTools = mcpClient.ListTools();
+            String skillText = workspace.ReadSkill(skill);
+            try {
+                return McpResources.Bind(skillText, localTools, remoteTools, arguments, mcpClient);
+            } catch (IllegalArgumentException exception) {
+                // 此处目录来自远端，不能归为提交任务时的参数错误。
+                throw new IllegalStateException("MCP 工具目录无效。", exception);
+            }
         } catch (RuntimeException exception) {
             mcpClient.close();
             throw exception;
-        }
-    }
-
-    /** 将已获准的 definitions 登记到 tools，使用 arguments 解析参数，通过 mcpClient 按原名调用。 */
-    static void AddRemoteTools(List<Tool> tools, ToolArguments arguments, McpClient mcpClient,
-                               List<ToolDefinition> definitions) {
-        Set<String> names = new HashSet<>();
-        // 本地名称优先，远程工具与已有名称冲突时追加序号。
-        for (Tool tool : tools) {
-            names.add(tool.Definition().name());
-        }
-        // 保留远端工具的原名，模型使用转换后的唯一名称。
-        for (ToolDefinition remote : definitions) {
-            String remoteName = remote.name();
-            String name = ModelName(remoteName, names);
-            names.add(name);
-            ToolDefinition definition = new ToolDefinition(name, remote.description(), remote.parametersJson());
-            tools.add(new McpTool(definition, remoteName, mcpClient, arguments));
-        }
-    }
-
-    /**
-     * 将远端名称转换为最多 64 个字符的函数名。
-     *
-     * @param remoteName MCP 服务返回的原始名称
-     * @param names 本次已经使用的名称
-     * @return 注册表中唯一的模型函数名
-     */
-    private static String ModelName(String remoteName, Set<String> names) {
-        String base = "mcp_" + remoteName.replaceAll("[^A-Za-z0-9_-]", "_");
-        String name = base.substring(0, Math.min(64, base.length()));
-        int index = 2;
-        // 不同名称可能在替换字符或截断后重名，依次追加序号。
-        while (names.contains(name)) {
-            String suffix = "_" + index;
-            name = base.substring(0, Math.min(64 - suffix.length(), base.length())) + suffix;
-            index++;
-        }
-        return name;
-    }
-
-    /**
-     * 一次任务持有的资源。
-     * @param skill 技能正文
-     * @param tools 已绑定本次会话的工具列表
-     * @param mcpClient 任务结束时需要关闭的远端客户端
-     */
-    record Resources(String skill, List<Tool> tools, McpClient mcpClient) implements RunResources {
-
-        /** 返回任务指定的技能文本。 */
-        @Override
-        public String SkillText() {
-            return skill;
-        }
-
-        /** 返回已绑定当前会话的工具。 */
-        @Override
-        public List<Tool> Tools() {
-            return tools;
-        }
-
-        /** 释放已建立的远端会话。 */
-        @Override
-        public void close() {
-            mcpClient.close();
         }
     }
 }

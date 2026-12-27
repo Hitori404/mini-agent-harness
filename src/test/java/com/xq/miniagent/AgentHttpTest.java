@@ -48,7 +48,6 @@ class AgentHttpTest implements HttpHandler {
     private volatile String pauseMessage;
     private boolean scheduling = true;
     private String mcpPath = "/mcp";
-    private String database = System.getenv("AGENT_TEST_DB_URL");
     private int checkpointBytes = 4194304;
     private volatile String pendingCalls;
     private final java.util.List<JsonNode> inputs = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -67,6 +66,7 @@ class AgentHttpTest implements HttpHandler {
     private volatile boolean failDiscovery;
     private volatile int remoteFailure;
     private volatile boolean invalidCursor;
+    private volatile boolean duplicateRemotePage;
 
     /** 在本机随机端口提供模型服务并启动示例。 */
     @BeforeEach
@@ -84,7 +84,8 @@ class AgentHttpTest implements HttpHandler {
         application = SpringApplication.run(MiniAgentHarnessApplication.class,
                 "--agent.retry-delay-ms=200", "--agent.wait-ms=900", "--agent.scheduling=" + scheduling, "--agent.scan-ms=50",
                 "--server.port=0", "--agent.api-key=old-shared", "--agent.admin-key=manager",
-                "--agent.callers=alice=caller,bob=visitor,third=third\"secret", "--spring.datasource.url=" + database,
+                "--agent.callers=alice=caller,bob=visitor,third=third\"secret",
+                "--spring.datasource.url=" + System.getenv("AGENT_TEST_DB_URL"),
                 "--agent.checkpoint-bytes=" + checkpointBytes,
                 "--agent.workspace=" + workspace, "--agent.model.url=" + base + "/chat",
                 "--agent.model.name=local", "--agent.model.api-key=local", "--agent.mcp-url=" + base + mcpPath);
@@ -196,6 +197,18 @@ class AgentHttpTest implements HttpHandler {
         assertEquals(1, released);
     }
 
+    /** 两页返回同一个原名和参数定义时，拒绝整个目录并释放会话。 */
+    @Test
+    void RejectsDuplicateRemoteNameAcrossPages() throws Exception {
+        duplicateRemotePage = true;
+        JsonNode failed = Run(sessionId, "查询工具", null, 502);
+        assertEquals("FAILED", failed.path("status").stringValue());
+        assertTrue(Steps(failed).isEmpty());
+        assertEquals(0, requests.get());
+        assertNull(remoteName);
+        assertEquals(1, released);
+    }
+
     /** 返回重复调用编号时拒绝整组操作，不产生远程调用和持久化记忆。 */
     @Test
     void RejectsDuplicateToolCallsBeforeExecution() throws Exception {
@@ -266,7 +279,7 @@ class AgentHttpTest implements HttpHandler {
         assertEquals(0, requests.get());
     }
 
-    /** 用旧队列模拟升级前已受理但归属不明的任务，只有管理员核对后才允许执行。 */
+    /** 已受理但归属不明的任务只有在管理员核对后才允许执行。 */
     @Test
     void PausesUnassignedSessionBeforeDispatch() throws Exception {
         StopScheduling();
@@ -752,6 +765,9 @@ class AgentHttpTest implements HttpHandler {
                 if (invalidCursor) {
                     result.put("nextCursor", 2);
                 }
+                if (duplicateRemotePage && !request.path("params").has("cursor")) {
+                    result.put("nextCursor", "second");
+                }
                 break;
             case "tools/call":
                 remoteName = request.path("params").path("name").stringValue();
@@ -1125,7 +1141,8 @@ class AgentHttpTest implements HttpHandler {
     }
 
     /** 检查开启调度前创建的六张表与受理、问答和尝试唯一性。 */
-    private void CheckSchema() {
+    @Test
+    void CreatesTaskTablesAndUniqueKeys() {
         var jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
         assertEquals(6, jdbc.queryForObject("""
                 SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()
@@ -1140,35 +1157,15 @@ class AgentHttpTest implements HttpHandler {
                 "turn_id", "task_id,step_no,attempt_no")), keys.toString());
     }
 
-    /** 在普通专用库中核对实际建表结构。 */
+    /** 未分配的历史问答不能由请求认领，新任务只关联自己产生的问答和首次受理编号。 */
     @Test
-    void CreatesTaskTablesAndUniqueKeys() {
-        CheckSchema();
-    }
-
-    /** 在另一个空测试库先执行原版 DDL，写入历史问答后再启动新应用。只向新库写入测试数据。 */
-    @Test
-    @EnabledIfEnvironmentVariable(named = "AGENT_TEST_UPGRADE_URL",
-            matches = "jdbc:mysql://[a-zA-Z0-9.-]+(?::[0-9]+)?/mini_agent_harness_test_upgrade\\w*")
-    void UpgradesLegacyTurnsWithoutClaimingThem() throws Exception {
-        application.close();
-        database = System.getenv("AGENT_TEST_UPGRADE_URL");
-        var fixture = new org.springframework.jdbc.datasource.DriverManagerDataSource(database,
-                System.getenv().getOrDefault("AGENT_DB_USERNAME", "root"),
-                System.getenv().getOrDefault("AGENT_DB_PASSWORD", ""));
-        var jdbc = new org.springframework.jdbc.core.JdbcTemplate(fixture);
-        assertEquals(0, jdbc.queryForObject(
-                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()", Integer.class),
-                "升级测试要求单独的空数据库");
-        new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
-                new org.springframework.core.io.ClassPathResource("legacy-schema.sql")).execute(fixture);
+    void ProtectsUnassignedHistoryAndLinksOnlyTheNewTurn() throws Exception {
+        var jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
         jdbc.update("INSERT INTO agent_session VALUES(?,?,?,0)", sessionId, "", "旧记忆");
         jdbc.update("""
                 INSERT INTO agent_turn(session_id,trace_id,question,answer,steps,input_tokens,output_tokens,estimated)
                 VALUES(?,UUID(),'原问题','原回答','',3,4,FALSE)
                 """, sessionId);
-        StartApplication();
-        CheckSchema();
         Run(sessionId, "新问题", null, 404);
         Api("tasks", "visitor", "old", Body(sessionId, "认领历史"), 404);
         assertEquals(0, requests.get());
@@ -1180,7 +1177,8 @@ class AgentHttpTest implements HttpHandler {
         Restart();
         Await(current, "SUCCEEDED");
         assertEquals(1, requests.get());
-        assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM agent_turn", Integer.class));
+        jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+        assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM agent_turn WHERE session_id=?", Integer.class, sessionId));
         assertEquals(current.get("traceId").stringValue(), jdbc.queryForObject("""
                 SELECT agent_turn.trace_id FROM agent_turn JOIN agent_task USING(turn_id) WHERE task_id=?
                 """, String.class, current.get("taskId").stringValue()));
@@ -1188,8 +1186,9 @@ class AgentHttpTest implements HttpHandler {
                 SELECT question FROM agent_turn JOIN agent_task USING(turn_id) WHERE task_id=?
                 """, String.class, current.get("taskId").stringValue()));
         assertEquals(1, jdbc.queryForObject("""
-                SELECT COUNT(*) FROM agent_turn LEFT JOIN agent_task USING(turn_id) WHERE task_id IS NULL
-                """, Integer.class));
+                SELECT COUNT(*) FROM agent_turn a LEFT JOIN agent_task t USING(turn_id)
+                WHERE a.session_id=? AND t.task_id IS NULL
+                """, Integer.class, sessionId));
     }
 
     /** 完整快照超限时不发出请求，不留下虚假的尝试记录。 */
@@ -1250,24 +1249,64 @@ class AgentHttpTest implements HttpHandler {
         assertEquals(2, Steps(task).get(2).get("attemptNo").intValue());
     }
 
-    /** 检查模型回显短凭据及认证头时，数据库快照、步骤、问答及公开结果均无泄露。 */
+    /** 模型回复含凭据时拒收正文，保留已知用量且不得写入问答。 */
     @Test
     void RejectsCredentialEchoes() throws Exception {
         var jdbc = application.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
         // 逐一验证含上下文的短密钥和未经许可的认证头。
         for (String text : java.util.List.of("echo local value", "X-API-Key: leaked", "echo visitor value")) {
             pendingCalls = """
-                    {"choices":[{"message":{"role":"assistant","content":"%s"}}]}
+                    {"choices":[{"message":{"role":"assistant","content":"%s"}}],
+                     "usage":{"prompt_tokens":23,"completion_tokens":5}}
                     """.formatted(text);
             JsonNode task = Api("tasks", "caller", UUID.randomUUID().toString(), Body(sessionId, "查询"), 202);
             JsonNode result = Await(task, "FAILED");
+            JsonNode steps = Steps(task);
+            assertEquals(1, steps.size());
+            JsonNode attempt = steps.get(0);
+            assertEquals("FAILED", attempt.get("status").stringValue());
+            assertEquals(23, attempt.get("inputTokens").intValue());
+            assertEquals(5, attempt.get("outputTokens").intValue());
+            assertFalse(attempt.get("estimated").booleanValue());
+            assertFalse(attempt.get("unconfirmedCost").booleanValue());
+            assertEquals(23, result.get("inputTokens").intValue());
+            assertEquals(5, result.get("outputTokens").intValue());
+            assertFalse(result.get("estimated").booleanValue());
+            assertFalse(result.get("unconfirmedCost").booleanValue());
             assertFalse(result.toString().contains(text));
-            assertFalse(Steps(task).toString().contains(text));
+            assertFalse(steps.toString().contains(text));
             assertEquals(0, jdbc.queryForObject("""
                     SELECT COUNT(*) FROM agent_task t JOIN agent_task_step s USING(task_id)
                     WHERE task_id=? AND (CAST(t.checkpoint_json AS CHAR) LIKE ? OR CAST(s.result_json AS CHAR) LIKE ?)
                     """, Integer.class, task.get("taskId").stringValue(), "%" + text + "%", "%" + text + "%"));
         }
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM agent_turn WHERE session_id=?", Integer.class, sessionId));
+    }
+
+    /** 超限的回复仍计入估算用量，之前成功的轮次不重复累计，超时的费用保持待确认。 */
+    @Test
+    void KeepsUsageWhenModelCheckpointIsTooLarge() throws Exception {
+        checkpointBytes = 32768;
+        Restart();
+        toolRounds = 1;
+        failures.add(408);
+        pendingCalls = """
+                {"choices":[{"message":{"role":"assistant","content":"%s"}}]}
+                """.formatted("x".repeat(checkpointBytes));
+        JsonNode task = Api("tasks", "caller", "large-reply", Body(sessionId, "超限"), 202);
+        JsonNode result = Await(task, "FAILED");
+        JsonNode steps = Steps(task);
+        assertEquals(4, steps.size());
+        assertTrue(steps.get(2).get("unconfirmedCost").booleanValue());
+        JsonNode attempt = steps.get(3);
+        assertEquals("FAILED", attempt.get("status").stringValue());
+        assertTrue(attempt.get("estimated").booleanValue());
+        assertFalse(attempt.get("unconfirmedCost").booleanValue());
+        assertTrue(result.get("estimated").booleanValue());
+        assertTrue(result.get("unconfirmedCost").booleanValue());
+        assertEquals(10 + attempt.get("inputTokens").longValue(), result.get("inputTokens").longValue());
+        assertEquals(3 + attempt.get("outputTokens").longValue(), result.get("outputTokens").longValue());
+        assertFalse(result.has("reply"));
     }
 
     /** 无法绑定正文或分页参数时也要有独立的请求编号。 */

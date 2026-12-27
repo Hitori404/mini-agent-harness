@@ -25,16 +25,8 @@ public record ExecutorResources(String skillText, Set<String> tools, List<ToolDe
         if (!mcpTools.isEmpty() && (mcpUrl == null || mcpUrl.isBlank())) {
             throw new IllegalArgumentException("缺少本次任务的 MCP 服务地址。");
         }
-        Set<String> originals = new java.util.HashSet<>();
-        // 只消费启动方交付的定义，执行器没有读取整个 MCP 目录的权限。
-        for (ToolDefinition definition : mcpTools) {
-            if (definition.name() == null || definition.name().isBlank() || !originals.add(definition.name())) {
-                throw new IllegalArgumentException("远端工具原名缺失或重复。");
-            }
-            arguments.Parse(definition.parametersJson());
-        }
+        // 只绑定启动方交付的定义，不请求整个 MCP 目录。
         McpClient client = new McpClient(mcpTools.isEmpty() ? null : mcpUrl, mapper);
-        ExampleRunResourceProvider.AddRemoteTools(available, arguments, client, mcpTools);
-        return new ExampleRunResourceProvider.Resources(skillText, List.copyOf(available), client);
+        return McpResources.Bind(skillText, available, mcpTools, arguments, client);
     }
 }

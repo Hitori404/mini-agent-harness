@@ -189,6 +189,21 @@ class ExecutorTest implements HttpHandler {
         assertFalse(sentAuthorization);
     }
 
+    /** 即使参数定义不同，执行器也必须在请求模型或发现工具前拒绝重复的 MCP 原名。 */
+    @Test
+    void RejectsDuplicateRemoteNameInSuppliedTools() throws Exception {
+        var task = (tools.jackson.databind.node.ObjectNode) mapper.readTree(input);
+        var definitions = task.putArray("mcpTools");
+        definitions.addObject().put("name", "note.read").put("parametersJson", "{\"type\":\"object\"}");
+        definitions.addObject().put("name", "note.read").put("parametersJson", "{\"type\":\"object\",\"properties\":{}}");
+        JsonNode failed = Execute(task.toString(), 1);
+        assertEquals("PREPARE", failed.path("phase").stringValue());
+        assertEquals("IllegalArgumentException", failed.path("error").stringValue());
+        assertTrue(requests.isEmpty());
+        assertEquals(0, discoveries);
+        assertNull(remoteName);
+    }
+
     /** 多项任务或未实现的文件权限均在请求模型前拒绝。 */
     @Test
     void RejectsExtraTasksAndHostFileAccess() throws Exception {

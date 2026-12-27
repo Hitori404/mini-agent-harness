@@ -3,6 +3,7 @@ package com.xq.miniagent.task;
 import com.xq.miniagent.CallerCredentials;
 import com.xq.miniagent.agent.RunState;
 import com.xq.miniagent.model.ModelReply;
+import com.xq.miniagent.model.RejectedModelReply;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -76,7 +77,16 @@ public class StepJournal {
     /** 锁定任务行，将 state 与原步骤核对，原子提交尝试记录和下一位置。 */
     @Transactional
     public void Save(RunState state) {
-        String json = Encode(state);
+        String json;
+        try {
+            json = Encode(state);
+        } catch (IllegalArgumentException exception) {
+            // 工具调用后也保留上一条模型回复，只有刚收到的模型回复需要结算。
+            if (!state.started() && state.toolResult() == null && state.reply() != null) {
+                throw new RejectedModelReply(state.reply());
+            }
+            throw exception;
+        }
         RunState previous = Read(state.taskId(), " FOR UPDATE");
         if (state.started()) {
             int step = previous == null ? 1 : previous.step();

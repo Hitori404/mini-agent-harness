@@ -229,20 +229,26 @@ public class TaskRepository {
             throw new TaskConflict("任务已离开队首。");
         }
         int changed = jdbc.sql("""
-                UPDATE agent_task_step SET input_tokens=?,output_tokens=?,estimated=FALSE,
+                UPDATE agent_task_step SET input_tokens=?,output_tokens=?,estimated=?,
                     unconfirmed_cost=?,status='FAILED',finished_at=CURRENT_TIMESTAMP(6)
                 WHERE task_id=? AND step_type='MODEL' AND status='RUNNING'
-                """).params(failure.Input(), failure.Output(), failure.UnconfirmedCost(), task.taskId()).update();
+                """).params(failure.Input(), failure.Output(), failure.Estimated(),
+                failure.UnconfirmedCost(), task.taskId()).update();
         if (changed != 1) {
             throw new TaskConflict("当前模型尝试已结束。");
         }
         jdbc.sql("""
                 UPDATE agent_task SET unconfirmed_cost=unconfirmed_cost OR ?,
                     checkpoint_json=IF(?,JSON_SET(checkpoint_json,'$.unconfirmedCost',CAST('true' AS JSON)),checkpoint_json),
-                    result_json=(SELECT JSON_OBJECT('inputTokens',SUM(input_tokens),'outputTokens',SUM(output_tokens))
+                    result_json=(SELECT JSON_OBJECT('inputTokens',SUM(input_tokens),'outputTokens',SUM(output_tokens),
+                                     'estimated',CAST(IF(MAX(estimated),'true','false') AS JSON))
                                  FROM agent_task_step WHERE task_id=?)
                 WHERE task_id=? AND status='RUNNING'
                 """).params(failure.UnconfirmedCost(), failure.UnconfirmedCost(), task.taskId(), task.taskId()).update();
-        Fail(task, "UPSTREAM", "模型回复不可用。");
+        if (failure.RejectedByCheckpoint()) {
+            Fail(task, "INVALID", "任务参数或技能无效。");
+        } else {
+            Fail(task, "UPSTREAM", "模型回复不可用。");
+        }
     }
 }
