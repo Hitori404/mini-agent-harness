@@ -10,6 +10,12 @@ public final class TemporaryModelFailure extends IllegalStateException {
         this.unconfirmedCost = unconfirmedCost;
     }
 
+    /** 连接或超时异常由模型客户端保留原始原因，对外只使用可公开的故障分类。 */
+    TemporaryModelFailure(String message, boolean unconfirmedCost, Throwable cause) {
+        super(message, cause);
+        this.unconfirmedCost = unconfirmedCost;
+    }
+
     /** 没有收到可靠回复时，不能把未知用量当作零。 */
     public boolean UnconfirmedCost() {
         return unconfirmedCost;

@@ -1,16 +1,18 @@
 package com.xq.miniagent.tool;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** 为一次任务建立按名称查找的工具表，保留登记顺序。 */
 public final class ToolRegistry {
 
     private final Map<String, Tool> tools = new LinkedHashMap<>();
     private final List<ToolDefinition> definitions;
-    private final java.util.Set<String> missing = new java.util.HashSet<>();
+    private final Set<String> missing = new HashSet<>();
 
     /** 登记 availableTools，重名时阻止任务继续，防止同名工具互相覆盖。 */
     public ToolRegistry(List<Tool> availableTools) {
@@ -39,7 +41,7 @@ public final class ToolRegistry {
         return name.replaceAll("[\\p{Cc}\\p{Zl}\\p{Zp}]", "_");
     }
 
-    /** 按 toolCall 的名称执行工具，参数和工具执行错误转换为相同编号的失败结果。 */
+    /** 不提供执行上下文，错误分类与 {@link #Execute(ToolCall, ToolExecutionContext)} 相同。 */
     public ToolResult Execute(ToolCall toolCall) {
         return Execute(toolCall, null);
     }
@@ -54,7 +56,11 @@ public final class ToolRegistry {
         return Map.copyOf(identities);
     }
 
-    /** 在重放 toolCall 之前核对原始身份 original 和当前的幂等保证。 */
+    /**
+     * 在重放 toolCall 之前核对原始身份 original 和当前的幂等保证。
+     *
+     * @throws UnknownToolOutcome 原工具已失效、不具备重试保证或当前身份与记录不一致
+     */
     public void CheckRetry(ToolCall toolCall, ToolIdentity original) {
         Tool current = tools.get(toolCall.name());
         if (current == null || original == null || !original.CanRetry() || !original.equals(current.Identity())) {
@@ -62,7 +68,15 @@ public final class ToolRegistry {
         }
     }
 
-    /** 使用 context 和原始 toolCall 执行一次操作，仅将明确的失败交回模型。 */
+    /**
+     * 在本次任务的可见范围内执行一次操作。
+     *
+     * @param toolCall 具有模型调用编号、登记名称和参数的调用
+     * @param context 执行位置及幂等标识，直接调用可为空
+     * @return 与原调用编号配对的结果，未登记工具和明确的工具错误以失败结果返回
+     * @throws IllegalStateException 恢复时找不到原工具或其定义已改变
+     * @throws UnknownToolOutcome 未能确认执行结果，禁止把底层异常或未确认的结果反馈给模型
+     */
     public ToolResult Execute(ToolCall toolCall, ToolExecutionContext context) {
         Tool tool = tools.get(toolCall.name());
         if (missing.contains(toolCall.name())) {
@@ -80,28 +94,39 @@ public final class ToolRegistry {
         }
     }
 
-    /** 以原目录 original 的名称重新绑定现有资源，禁止调用在原任务目录之外的工具。 */
+    /**
+     * 以检查点原目录 original 的别名绑定本次可用资源，移除原目录以外的工具。
+     * 对暂时缺失的工具只保留失效标记，恢复时不重放已经完成的调用。
+     *
+     * @throws IllegalStateException 同一原始身份有多个候选项，无法确定应执行哪一项
+     */
     public void Restore(Map<String, ToolIdentity> original) {
         List<Tool> discovered = List.copyOf(tools.values());
         tools.clear();
         // 仅恢复能够唯一识别的操作。失效项要在实际使用时阻止执行。
         for (ToolIdentity identity : original.values()) {
             String alias = identity.definition().name();
-            Tool matched = null;
-            // 同一模型别名可能在重新发现后属于其他工具，必须检查服务端原名。
-            for (Tool candidate : discovered) {
-                if (candidate.Matches(identity)) {
-                    if (matched != null) {
-                        throw new IllegalStateException("原工具对应多个候选项。");
-                    }
-                    matched = candidate;
-                }
-            }
+            Tool matched = findUniqueMatch(discovered, identity);
             if (matched == null) {
                 missing.add(alias);
             } else {
                 tools.put(alias, matched);
             }
         }
+    }
+
+    /** 重新发现后同一别名可能已属于另一工具，必须用服务端原名和参数定义核对身份。 */
+    private Tool findUniqueMatch(List<Tool> discovered, ToolIdentity identity) {
+        Tool matched = null;
+        for (Tool candidate : discovered) {
+            if (!candidate.Matches(identity)) {
+                continue;
+            }
+            if (matched != null) {
+                throw new IllegalStateException("原工具对应多个候选项。");
+            }
+            matched = candidate;
+        }
+        return matched;
     }
 }

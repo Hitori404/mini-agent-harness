@@ -23,7 +23,7 @@ final class ToolArguments {
      * @param fields 所有必填字符串的名称
      * @return 禁止额外参数的对象定义
      */
-    ObjectNode LocalSchema(String... fields) {
+    ObjectNode localSchema(String... fields) {
         ObjectNode schema = objectMapper.createObjectNode();
         schema.put("type", "object");
         schema.put("additionalProperties", false);
@@ -42,8 +42,9 @@ final class ToolArguments {
      *
      * @param arguments 模型给出的 JSON 字符串
      * @return 工具参数对象
+     * @throws ToolFailure 输入为空、格式错误或不是单个对象时抛出，消息不含原始参数
      */
-    ObjectNode Parse(String arguments) {
+    ObjectNode parse(String arguments) {
         if (arguments == null || arguments.isBlank()) {
             throw new ToolFailure("工具参数不能为空，无参数时请传 {}");
         }

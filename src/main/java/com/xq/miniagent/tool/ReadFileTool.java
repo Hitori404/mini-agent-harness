@@ -15,8 +15,8 @@ final class ReadFileTool extends LocalTool {
 
     /** 按 parameters 中的相对路径返回文件正文。 */
     @Override
-    protected String Execute(ObjectNode parameters) {
-        return workspace.ReadFile(parameters.get("path").stringValue());
+    protected String executeValidated(ObjectNode parameters) {
+        return workspace.readFile(parameters.get("path").stringValue());
     }
 
     /** 该查询不会修改会话或外部系统。 */

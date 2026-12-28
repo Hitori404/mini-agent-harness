@@ -1,0 +1,220 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.miniagent.task.mapper.TaskMapper">
+    <!-- 显式匹配 record 的构造参数及基本类型，不依赖查询列位置推断。 -->
+    <resultMap id="taskRecord" type="com.xq.miniagent.task.TaskRecord">
+        <constructor>
+            <idArg column="task_id" javaType="string"/>
+            <arg column="submission_trace_id" javaType="string"/>
+            <arg column="session_id" javaType="string"/>
+            <arg column="sequence_no" javaType="_long"/>
+            <arg column="status" javaType="string"/>
+            <arg column="phase" javaType="string"/>
+            <arg column="request_json" javaType="string"/>
+            <arg column="result_json" javaType="string"/>
+            <arg column="error_message" javaType="string"/>
+            <arg column="failure_kind" javaType="string"/>
+            <arg column="unconfirmed_cost" javaType="_boolean"/>
+            <arg column="retry_count" javaType="_int"/>
+            <arg column="next_retry_at" javaType="java.time.LocalDateTime"/>
+        </constructor>
+    </resultMap>
+
+    <sql id="selectTask">
+        SELECT task_id, submission_trace_id, session_id, sequence_no, status, phase,
+               request_json, result_json, error_message, failure_kind,
+               unconfirmed_cost, retry_count, next_retry_at
+        FROM agent_task
+    </sql>
+
+    <!-- 请求和结果只能随已授权的任务一起读出，禁止先查出其他会话的内容再由 Java 过滤。 -->
+    <sql id="ownedBy">
+        AND EXISTS (
+            SELECT 1 FROM agent_session_owner o
+            WHERE o.session_id = agent_task.session_id AND o.owner_id = #{caller}
+        )
+    </sql>
+
+    <select id="getTask" resultMap="taskRecord">
+        <include refid="selectTask"/>
+        WHERE task_id = #{taskId}
+    </select>
+
+    <select id="getOwned" resultMap="taskRecord">
+        <include refid="selectTask"/>
+        WHERE task_id = #{taskId}
+        <include refid="ownedBy"/>
+    </select>
+
+    <select id="findByKey" resultMap="taskRecord">
+        <include refid="selectTask"/>
+        WHERE session_id = #{sessionId} AND idempotency_key = #{key}
+    </select>
+
+    <select id="listHistory" resultMap="taskRecord">
+        <include refid="selectTask"/>
+        WHERE session_id = #{sessionId} AND sequence_no > #{after}
+        <include refid="ownedBy"/>
+        ORDER BY sequence_no
+        LIMIT #{limit}
+    </select>
+
+    <!-- 停用的调用者不能触发重启恢复、定时扫描或实际领取。空集合也必须拒绝全部候选。 -->
+    <sql id="activeOwners">
+        <choose>
+            <when test="owners != null and !owners.isEmpty()">
+                AND o.owner_id IN
+                <foreach collection="owners" item="owner" open="(" separator="," close=")">
+                    #{owner}
+                </foreach>
+            </when>
+            <otherwise>
+                AND 1 = 0
+            </otherwise>
+        </choose>
+    </sql>
+
+    <select id="listInterrupted" resultType="string">
+        SELECT t.task_id
+        FROM agent_task t
+        JOIN agent_session_owner o ON o.session_id = t.session_id
+        WHERE t.status = 'RUNNING'
+        <include refid="activeOwners"/>
+    </select>
+
+    <select id="listDue" resultType="string">
+        SELECT t.task_id
+        FROM agent_task t
+        JOIN agent_session_queue q ON q.head_task_id = t.task_id
+        JOIN agent_session_owner o ON o.session_id = t.session_id
+        WHERE t.status = 'PENDING' AND t.next_retry_at &lt;= CURRENT_TIMESTAMP(6)
+        <include refid="activeOwners"/>
+        ORDER BY t.next_retry_at
+        LIMIT 32
+    </select>
+
+    <!-- 只锁归属行。队列锁取得后才能更新任务行，避免与受理、取消的锁顺序相反。 -->
+    <select id="lockEligibleSession" resultType="string">
+        SELECT t.session_id
+        FROM agent_task t
+        JOIN agent_session_owner o ON o.session_id = t.session_id
+        WHERE t.task_id = #{taskId}
+        <include refid="activeOwners"/>
+        FOR SHARE OF o
+    </select>
+
+    <!-- 扫描只产生候选，持有队列锁后还要按数据库时间重新判断到期条件。 -->
+    <update id="claim">
+        UPDATE agent_task
+        SET status = 'RUNNING', started = TRUE
+        WHERE task_id = #{taskId} AND status = 'PENDING' AND next_retry_at &lt;= CURRENT_TIMESTAMP(6)
+    </update>
+
+    <select id="selectTaskForUpdate" resultMap="taskRecord">
+        <include refid="selectTask"/>
+        WHERE task_id = #{taskId}
+        FOR UPDATE
+    </select>
+
+    <!-- UNKNOWN 仍占用队首，只有明确结束的任务才可以跳过。 -->
+    <select id="lockNextTask" resultType="string">
+        SELECT task_id
+        FROM agent_task
+        WHERE session_id = #{sessionId} AND sequence_no > #{sequenceNo}
+          AND status NOT IN ('CANCELLED', 'FAILED', 'SUCCEEDED')
+        ORDER BY sequence_no
+        LIMIT 1 FOR UPDATE
+    </select>
+
+    <update id="fail">
+        UPDATE agent_task
+        SET status = 'FAILED', failure_kind = #{kind}, error_message = #{reason}
+        WHERE task_id = #{taskId} AND status = 'RUNNING'
+    </update>
+
+    <update id="cancel">
+        UPDATE agent_task
+        SET status = 'CANCELLED'
+        WHERE task_id = #{taskId} AND status = 'PENDING' AND started = FALSE
+    </update>
+
+    <!-- 直接更新旧现场中的布尔标记，避免把未通过内容检查的回复写入检查点。 -->
+    <sql id="markUnconfirmed">
+        JSON_SET(checkpoint_json, '$.unconfirmedCost', CAST('true' AS JSON))
+    </sql>
+
+    <!-- 保留 SQL SUM 对全空用量的 NULL 语义，并确保 estimated 在 JSON 中仍是布尔值。 -->
+    <update id="saveRejectedUsage">
+        UPDATE agent_task
+        SET unconfirmed_cost = unconfirmed_cost OR #{unconfirmedCost},
+            checkpoint_json = IF(#{unconfirmedCost}, <include refid="markUnconfirmed"/>, checkpoint_json),
+            result_json = (
+                SELECT JSON_OBJECT('inputTokens', SUM(input_tokens), 'outputTokens', SUM(output_tokens),
+                                   'estimated', CAST(IF(MAX(estimated), 'true', 'false') AS JSON))
+                FROM agent_task_step
+                WHERE task_id = #{taskId}
+            )
+        WHERE task_id = #{taskId} AND status = 'RUNNING'
+    </update>
+
+    <!-- 保存尝试前使用锁定读核对位置，恢复和普通读取保持原来的非锁定读。 -->
+    <select id="selectCheckpoint" resultType="string">
+        SELECT COALESCE(checkpoint_json, '')
+        FROM agent_task
+        WHERE task_id = #{taskId}
+        <if test="lock">
+            FOR UPDATE
+        </if>
+    </select>
+
+    <update id="saveCheckpoint">
+        UPDATE agent_task
+        SET checkpoint_json = #{checkpointJson}, phase = #{phase}
+        WHERE task_id = #{taskId} AND status = 'RUNNING'
+    </update>
+
+    <!-- 与本次事务写入的问答精确关联，不能以会话最新一条代替原始受理编号。 -->
+    <update id="complete">
+        UPDATE agent_task t
+        JOIN agent_turn a ON a.session_id = t.session_id AND a.trace_id = t.submission_trace_id
+        SET t.status = 'SUCCEEDED', t.turn_id = a.turn_id, t.result_json = #{resultJson}
+        WHERE t.task_id = #{taskId} AND t.status = 'RUNNING' AND t.phase = 'FINISH'
+    </update>
+
+    <update id="requeue">
+        UPDATE agent_task
+        SET status = 'PENDING'
+        WHERE task_id = #{taskId} AND status = 'RUNNING'
+    </update>
+
+    <update id="markUnknown">
+        UPDATE agent_task
+        SET status = 'UNKNOWN', error_message = '工具操作结果待核实。'
+        WHERE task_id = #{taskId} AND status = 'RUNNING'
+    </update>
+
+    <!-- 中断恢复沿用原尝试的开始时间；正常失败使用数据库时钟，保留微秒精度。 -->
+    <update id="applyRetry">
+        UPDATE agent_task
+        SET status = #{status},
+            checkpoint_json = IF(#{markUnconfirmed}, <include refid="markUnconfirmed"/>, checkpoint_json),
+            unconfirmed_cost = #{unconfirmedCost},
+            retry_count = retry_count + #{retryIncrement},
+            next_retry_at = TIMESTAMPADD(MICROSECOND, #{delayMicros},
+                                         COALESCE(#{interruptedAt,jdbcType=TIMESTAMP}, CURRENT_TIMESTAMP(6))),
+            error_message = #{errorMessage,jdbcType=VARCHAR},
+            failure_kind = #{failureKind,jdbcType=VARCHAR}
+        WHERE task_id = #{taskId} AND status = 'RUNNING'
+    </update>
+
+    <!-- 人工终止不需要重写原现场，即使后来调低了检查点上限也可以结束任务。 -->
+    <update id="applyResolution">
+        UPDATE agent_task
+        SET status = #{status}, phase = #{phase},
+            checkpoint_json = COALESCE(#{checkpointJson,jdbcType=VARCHAR}, checkpoint_json),
+            next_retry_at = CURRENT_TIMESTAMP(6),
+            error_message = #{errorMessage,jdbcType=VARCHAR},
+            failure_kind = #{failureKind,jdbcType=VARCHAR}
+        WHERE task_id = #{taskId} AND status = 'UNKNOWN'
+    </update>
+</mapper>

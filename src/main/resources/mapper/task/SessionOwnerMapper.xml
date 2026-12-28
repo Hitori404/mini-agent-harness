@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.miniagent.task.mapper.SessionOwnerMapper">
+    <!-- 两个调用者同时首次提交时竞争同一主键。重复插入绝不改写原归属。 -->
+    <insert id="ensureRow">
+        INSERT INTO agent_session_owner (session_id) VALUES (#{sessionId})
+        ON DUPLICATE KEY UPDATE session_id = session_id
+    </insert>
+
+    <select id="selectOwnerForUpdate" resultType="string">
+        SELECT COALESCE(owner_id, '')
+        FROM agent_session_owner
+        WHERE session_id = #{sessionId}
+        FOR UPDATE
+    </select>
+
+    <!-- 旧库中的单独记忆、队列或任务都视为已有数据，不能由本次调用自动绑定。 -->
+    <select id="hasSessionData" resultType="boolean">
+        SELECT EXISTS(SELECT 1 FROM agent_session WHERE session_id = #{sessionId})
+            OR EXISTS(SELECT 1 FROM agent_session_queue WHERE session_id = #{sessionId})
+            OR EXISTS(SELECT 1 FROM agent_task WHERE session_id = #{sessionId})
+    </select>
+</mapper>

@@ -11,7 +11,11 @@ Java 21 单 Agent 执行框架。根工程打包一个 Spring Boot 应用，提�
 项目按功能分包。直接调用时，实现 `ChatModel`、`SessionStore` 和 `RunResourceProvider`，再创建 [ReActAgent](src/main/java/com/xq/miniagent/agent/ReActAgent.java)。[AgentRunTest](src/test/java/com/xq/miniagent/agent/AgentRunTest.java) 演示了如何使用内存会话、自定义模型和工具。
 
 ```java
-import com.xq.miniagent.agent.*;
+import com.xq.miniagent.agent.Agent;
+import com.xq.miniagent.agent.AgentOptions;
+import com.xq.miniagent.agent.AgentRequest;
+import com.xq.miniagent.agent.AgentResult;
+import com.xq.miniagent.agent.ReActAgent;
 import com.xq.miniagent.model.ChatModel;
 import com.xq.miniagent.session.SessionStore;
 import com.xq.miniagent.tool.RunResourceProvider;
@@ -99,7 +103,7 @@ Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/age
 
 ## 持久化任务
 
-启动时保留原会话和问答。以下操作仅针对本人的会话。
+启动时保留原会话和问答。HTTP 入口沿用扁平 JSON 和原有状态码。以下操作仅针对本人的会话。
 
 - `POST /agent/run` 允许省略幂等键，每次省略都会创建任务。正常完成返回原有回答和用量，首次等待中遇到参数或上游错误仍返回 400 或 502。
 - `POST /agent/tasks` 接收相同正文，必须提供 `Idempotency-Key`。首次受理返回 202。两种入口在同一会话内共享幂等键，重复提交已结束的任务返回 200，改变消息或技能返回 409。键限 1 至 128 个可见 ASCII 字符。
@@ -108,7 +112,7 @@ Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/age
 - `GET /agent/sessions/{sessionId}/tasks?after=0&limit=20` 按受理序号升序返回 `tasks`。下一页把 after 换成末项的 sequenceNo，limit 范围 1 至 100。
 - `GET /agent/tasks/{taskId}/steps` 按步骤和尝试顺序返回记录。没有收到回复时 Token 数为空，`unconfirmedCost` 表示可能额外计费，`estimated` 表示已收到回复但用量由本地估算。
 - 如果模型回复因检查点超限或包含凭据而被拒收，任务失败，正文不会写入检查点、步骤结果或问答。步骤和任务结果仍保留已知或估算的用量，以及此前未确认的费用标记。
-- `POST /agent/tasks/{taskId}/cancel` 只能取消从未开始过的 PENDING 任务。等待重试时取消会返回 409。
+- `POST /agent/tasks/{taskId}/cancel` 只能取消从未开始过的 PENDING 任务。取消队首与放行下一项在同一事务中完成。等待重试时取消会返回 409。
 - `AGENT_MAX_RETRIES` 默认 3，`AGENT_RETRY_DELAY_MS` 默认 2000。首次请求后依次等待 2、4、8 秒。每次外部调用前后保存检查点，`AGENT_CHECKPOINT_BYTES` 默认 4194304 字节，超出限制停止调用。
 
 ### 核实结果不明的操作
@@ -129,9 +133,26 @@ Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/age
 
 补录后模型会收到原调用编号对应的结果。批准重试会沿用原操作编号。终止释放队首，已经发生的写入不会撤销。步骤记录保留处理决定、时间和原因。请求正文、工具参数、技能、记忆等保存在数据库中，应限制访问和备份权限。
 
+## 代码结构
+
+- [任务入口](src/main/java/com/xq/miniagent/task/controller/TaskController.java)负责绑定请求和选择响应状态。[任务服务](src/main/java/com/xq/miniagent/task/service)按受理、执行、检查点、重试、恢复和人工核实划分事务边界。耗时的模型、工具调用和同步等待都在事务外进行。
+- [任务转换器](src/main/java/com/xq/miniagent/task/convert)和[会话转换器](src/main/java/com/xq/miniagent/session/convert)使用 MapStruct。Maven 编译时运行 Lombok 和 MapStruct 注解处理器，生成的实现位于 `target/generated-sources/annotations`。
+- 持久化使用 MyBatis-Plus。[Mapper XML](src/main/resources/mapper)集中定义队列锁、条件更新和聚合查询。事务内每次锁定读取都访问数据库。变更映射后应运行专用 MySQL 验证。
+
+直接调用仍可使用 `Agent.Run`、`ReActAgent.Resume`、`Tool.Execute` 和 `mcp.McpClient`。原先直接依赖应用内部类的 Java 调用方需要同步调整导入和注入方式。
+
+| 原依赖 | 现在使用 |
+| --- | --- |
+| `session.JdbcSessionStore` | 注入 `session.SessionStore`，原 Bean 名 `jdbcSessionStore` 仍可用 |
+| `task.TaskRepository` | 受理、查询和取消使用 `task.service.TaskService`，后台领取和完成使用 `task.service.TaskExecutionService` |
+| `CallerCredentials` | `auth.CallerCredentials`，方法名改为小驼峰 |
+| `AgentConfiguration.CreateAgent` | `config.AgentConfiguration.createAgent`，原 Bean 名 `CreateAgent` 仍可用 |
+
 ## 验证
 
-`.\mvnw.cmd test` 默认运行直接调用测试、单任务执行器子进程测试和 Spring 组装检查。如需运行真实 HTTP 和 MySQL 联调，在同一 MySQL 实例另建专用库并显式设置测试地址。测试沿用上面的用户名和密码，使用本机模拟的模型和 MCP 服务。测试会向测试库写入随机会话。
+`.\mvnw.cmd test` 默认运行直接调用、执行器子进程、工具、HTTP 控制器和 Spring 组装等测试。Surefire 在 `test` 阶段同时发现 `*Test` 和 `*IT`，因此 `package` 和 `verify` 也会执行这些检查。报告位于 `target/surefire-reports`。
+
+真实 HTTP 和 MySQL 联调需要单独的测试库。测试沿用上面的用户名和密码，使用本机模拟的模型和 MCP 服务，会向测试库写入随机会话。
 
 ```sql
 CREATE DATABASE IF NOT EXISTS mini_agent_harness_test CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
@@ -149,4 +170,8 @@ $env:AGENT_TEST_FAULTS = 'true'
 .\mvnw.cmd verify
 ```
 
-未提供测试地址时，MySQL 联调用例会跳过。[测试入口](src/test/java/com/xq/miniagent/AgentHttpTest.java)只接受名称以 `mini_agent_harness_test` 开头且不带连接参数的专用测试库。
+测试地址仅接受库名以 `mini_agent_harness_test` 开头且不带连接参数的专用 MySQL 地址。未提供符合条件的地址时，以下集成测试会跳过。
+
+- [AgentHttpIT](src/test/java/com/xq/miniagent/AgentHttpIT.java)验证鉴权、排队、取消、重启恢复、故障回滚和人工核实。
+- [TaskMapperIT](src/test/java/com/xq/miniagent/task/mapper/TaskMapperIT.java)验证锁竞争和时间精度。
+- [SessionStoreIT](src/test/java/com/xq/miniagent/session/SessionStoreIT.java)验证会话游标、问答和事务回滚。

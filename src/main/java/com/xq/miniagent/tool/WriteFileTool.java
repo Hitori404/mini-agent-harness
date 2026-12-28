@@ -15,7 +15,7 @@ final class WriteFileTool extends LocalTool {
 
     /** 按 parameters 中的相对路径写入内容并返回写入提示。 */
     @Override
-    protected String Execute(ObjectNode parameters) {
-        return workspace.WriteFile(parameters.get("path").stringValue(), parameters.get("content").stringValue());
+    protected String executeValidated(ObjectNode parameters) {
+        return workspace.writeFile(parameters.get("path").stringValue(), parameters.get("content").stringValue());
     }
 }

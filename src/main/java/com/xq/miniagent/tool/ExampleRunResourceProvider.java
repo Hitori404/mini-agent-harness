@@ -1,6 +1,5 @@
 package com.xq.miniagent.tool;
 
-import com.xq.miniagent.mcp.McpClient;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
@@ -12,7 +11,7 @@ import java.util.List;
 
 /** 在每次任务内创建独立的工作区和 MCP 客户端。 */
 @Component
-public class ExampleRunResourceProvider implements RunResourceProvider {
+public class ExampleRunResourceProvider implements RunResourceProvider, SessionDirectory {
 
     private final Path workspaceRoot;
     private final String mcpUrl;
@@ -26,36 +25,42 @@ public class ExampleRunResourceProvider implements RunResourceProvider {
         this.objectMapper = objectMapper;
     }
 
-    /** 确认 sessionId 是否已有文件目录。无法确认不存在时按已有目录保护。 */
-    public boolean HasSessionDirectory(String sessionId) {
-        return new Workspace(workspaceRoot, SessionKey(sessionId)).HasSessionDirectory();
+    /** {@inheritDoc} */
+    @Override
+    public boolean hasSessionDirectory(String sessionId) {
+        return HasSessionDirectory(sessionId);
     }
 
-    /** 将区分大小写的 sessionId 转换为同一套目录名。 */
-    private String SessionKey(String sessionId) {
-        return HexFormat.of().formatHex(sessionId.getBytes(StandardCharsets.UTF_8));
+    /** 兼容已有 Java 调用方及其覆写，无法确认目录不存在时按已有目录保护。 */
+    public boolean HasSessionDirectory(String sessionId) {
+        return workspaceFor(sessionId).hasSessionDirectory();
+    }
+
+    /** 探测目录和实际读写共用 UTF-8 十六进制映射，在大小写不敏感的文件系统上也能区分会话。 */
+    private Workspace workspaceFor(String sessionId) {
+        String sessionKey = HexFormat.of().formatHex(sessionId.getBytes(StandardCharsets.UTF_8));
+        return new Workspace(workspaceRoot, sessionKey);
     }
 
     /** 用 sessionId 确定文件目录，读取指定 skill 并返回本次任务的资源。 */
     @Override
     public RunResources Open(String sessionId, String skill) {
-        String sessionKey = SessionKey(sessionId);
-        Workspace workspace = new Workspace(workspaceRoot, sessionKey);
-        McpClient mcpClient = new McpClient(mcpUrl, objectMapper);
+        Workspace workspace = workspaceFor(sessionId);
+        McpSession mcpSession = new McpSession(mcpUrl, objectMapper);
         try {
             ToolArguments arguments = new ToolArguments(objectMapper);
             List<Tool> localTools = List.of(new CurrentTimeTool(arguments),
                     new ReadFileTool(arguments, workspace), new WriteFileTool(arguments, workspace));
-            List<ToolDefinition> remoteTools = mcpClient.ListTools();
-            String skillText = workspace.ReadSkill(skill);
+            List<ToolDefinition> remoteTools = mcpSession.listTools();
+            String skillText = workspace.readSkill(skill);
             try {
-                return McpResources.Bind(skillText, localTools, remoteTools, arguments, mcpClient);
+                return McpResources.bind(skillText, localTools, remoteTools, arguments, mcpSession);
             } catch (IllegalArgumentException exception) {
                 // 此处目录来自远端，不能归为提交任务时的参数错误。
                 throw new IllegalStateException("MCP 工具目录无效。", exception);
             }
         } catch (RuntimeException exception) {
-            mcpClient.close();
+            mcpSession.close();
             throw exception;
         }
     }

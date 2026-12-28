@@ -12,6 +12,19 @@ spring:
 server:
   address: 127.0.0.1
 
+mybatis-plus:
+  mapper-locations: classpath*:/mapper/**/*.xml
+  configuration:
+    # 同一事务内的锁定读取也必须到数据库复核，不能命中前一次查询的会话缓存。
+    local-cache-scope: statement
+    cache-enabled: false
+  global-config:
+    banner: false
+
+logging:
+  pattern:
+    level: "%5p [traceId=%X{traceId:-} taskId=%X{taskId:-}]"
+
 agent:
   model:
     url: ${AGENT_MODEL_URL:}

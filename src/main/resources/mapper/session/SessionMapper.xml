@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.miniagent.session.mapper.SessionMapper">
+    <!-- 同一条语句完成首次保存和后续替换，不在读取和写入之间留下竞争窗口。 -->
+    <insert id="upsert">
+        INSERT INTO agent_session (session_id, summary, long_memory, compressed_through)
+        VALUES (#{sessionId}, #{summary}, #{longMemory}, #{compressedThrough}) AS incoming
+        ON DUPLICATE KEY UPDATE summary = incoming.summary,
+                                long_memory = incoming.long_memory,
+                                compressed_through = incoming.compressed_through
+    </insert>
+</mapper>
