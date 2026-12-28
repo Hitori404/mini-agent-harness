@@ -17,6 +17,7 @@ public record AgentOptions(int contextTokens, BigDecimal inputPrice, BigDecimal 
      * @param contextTokens 输入预算
      * @param inputPrice 每百万输入 Token 的单价
      * @param outputPrice 每百万输出 Token 的单价
+     * @throws IllegalArgumentException 预算小于 1024 或任意已设置的单价为负数
      */
     public AgentOptions {
         if (contextTokens < 1024) {

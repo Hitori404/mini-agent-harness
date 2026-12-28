@@ -14,7 +14,7 @@ final class CurrentTimeTool extends LocalTool {
 
     /** parameters 为空对象，返回当前时间。 */
     @Override
-    protected String Execute(ObjectNode parameters) {
+    protected String executeValidated(ObjectNode parameters) {
         return OffsetDateTime.now().toString();
     }
 

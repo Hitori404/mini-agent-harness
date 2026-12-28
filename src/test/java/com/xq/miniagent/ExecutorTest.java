@@ -5,24 +5,36 @@ import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** 用独立 JVM 和本机脚本模型验证执行器的单任务标准输入输出协议。 */
+@DisplayName("单任务执行器的子进程协议")
 class ExecutorTest implements HttpHandler {
-    private static final String input = """
+    private static final String INPUT = """
             {"taskId":"task-1","traceId":"trace-1","request":{"sessionId":"study","message":"记住：新笔记","skill":"note"},
              "skillText":"按时间排序","tools":["current_time"],
              "memory":{"summary":"","longMemory":"旧笔记","compressedThrough":0},
@@ -42,7 +54,7 @@ class ExecutorTest implements HttpHandler {
 
     /** 在回环地址上启动脚本服务。 */
     @BeforeEach
-    void Start() throws IOException {
+    void start() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", this);
         server.start();
@@ -50,15 +62,15 @@ class ExecutorTest implements HttpHandler {
 
     /** 关闭脚本服务。 */
     @AfterEach
-    void Stop() {
+    void stop() {
         server.stop(0);
     }
 
     /** 将任务正文 body 交给子进程，核对退出码 exitCode 并读取唯一的输出对象。 */
-    private JsonNode Execute(String body, int exitCode) throws Exception {
+    private JsonNode execute(String body, int exitCode) throws Exception {
         String javaCommand = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         String classPath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-        ProcessBuilder builder = new ProcessBuilder(javaCommand, "-cp", classPath,
+        ProcessBuilder builder = new ProcessBuilder(javaCommand, "-Dstderr.encoding=UTF-8", "-cp", classPath,
                 MiniAgentHarnessApplication.class.getName(), "--executor");
         builder.directory(directory.toFile());
         builder.redirectError(directory.resolve("stderr.txt").toFile());
@@ -70,14 +82,16 @@ class ExecutorTest implements HttpHandler {
         builder.environment().put("AGENT_MODEL_API_KEY", "not-for-executor");
         Process process = builder.start();
         try {
-            try (var stream = process.getOutputStream()) {
+            try (OutputStream stream = process.getOutputStream()) {
                 stream.write(body.getBytes(StandardCharsets.UTF_8));
             }
             assertTrue(process.waitFor(15, TimeUnit.SECONDS), "执行器应在一项任务结束后退出");
-            String output = java.nio.file.Files.readString(directory.resolve("stdout.json"));
-            assertEquals(exitCode, process.exitValue(), output + new String(
-                    java.nio.file.Files.readAllBytes(directory.resolve("stderr.txt")), StandardCharsets.UTF_8));
-            return mapper.reader(tools.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(output);
+            String output = Files.readString(directory.resolve("stdout.json"));
+            String diagnostics = Files.readString(directory.resolve("stderr.txt"));
+            assertEquals(exitCode, process.exitValue(), output + diagnostics);
+            assertFalse(diagnostics.contains("not-for-executor"));
+            assertFalse(diagnostics.contains("新笔记"));
+            return mapper.reader(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(output);
         } finally {
             process.destroyForcibly();
         }
@@ -91,7 +105,7 @@ class ExecutorTest implements HttpHandler {
                 sentAuthorization = true;
             }
             if ("/mcp".equals(exchange.getRequestURI().getPath())) {
-                HandleMcp(exchange);
+                handleMcp(exchange);
                 return;
             }
             requests.add(mapper.readTree(exchange.getRequestBody()));
@@ -121,16 +135,16 @@ class ExecutorTest implements HttpHandler {
     }
 
     /** 在 exchange 上仅提供调用服务，记录实际访问的工具原名及全量目录请求。 */
-    private void HandleMcp(HttpExchange exchange) throws IOException {
+    private void handleMcp(HttpExchange exchange) throws IOException {
         if ("DELETE".equals(exchange.getRequestMethod())) {
             released++;
             exchange.sendResponseHeaders(204, -1);
             return;
         }
         JsonNode request = mapper.readTree(exchange.getRequestBody());
-        var response = mapper.createObjectNode().put("jsonrpc", "2.0");
+        ObjectNode response = mapper.createObjectNode().put("jsonrpc", "2.0");
         response.set("id", request.path("id"));
-        var result = response.putObject("result");
+        ObjectNode result = response.putObject("result");
         switch (request.path("method").stringValue()) {
             case "initialize":
                 exchange.getResponseHeaders().set("Mcp-Session-Id", "test-only");
@@ -157,19 +171,20 @@ class ExecutorTest implements HttpHandler {
         exchange.getResponseBody().write(bytes);
     }
 
-    /** 未授权工具按编号返回失败，模型中断时退出并给出所在步骤，两条路径都关闭远端会话。 */
     @Test
-    void ReleasesResourcesOnToolFailureAndModelInterruption() throws Exception {
+    @DisplayName("未授权工具返回配对失败，模型中断报告步骤，两条路径都释放远端会话")
+    void releasesResourcesOnToolFailureAndModelInterruption() throws Exception {
         useRemote = true;
-        var task = (tools.jackson.databind.node.ObjectNode) mapper.readTree(input);
+        ObjectNode task = (ObjectNode) mapper.readTree(INPUT);
         task.remove("tools");
         task.putArray("mcpTools").addObject().put("name", "note.read").put("description", "本次读取")
                 .put("parametersJson", "{\"type\":\"object\"}");
         String body = task.toString();
-        JsonNode completed = Execute(body, 0);
+        JsonNode completed = execute(body, 0);
         assertEquals(1, released);
         assertEquals(1, requests.getFirst().path("tools").size());
-        assertEquals("本次读取", requests.getFirst().path("tools").path(0).path("function").path("description").stringValue());
+        JsonNode remoteTool = requests.getFirst().path("tools").path(0).path("function");
+        assertEquals("本次读取", remoteTool.path("description").stringValue());
         assertEquals("note.read", remoteName);
         assertTrue(completed.path("result").path("steps").path(1).stringValue().contains("失败"));
         JsonNode messages = requests.getLast().path("messages");
@@ -178,25 +193,30 @@ class ExecutorTest implements HttpHandler {
         assertEquals("本次笔记", messages.path(messages.size() - 1).path("content").stringValue());
         requests.clear();
         failModel = true;
-        JsonNode failed = Execute(body, 1);
+        JsonNode failed = execute(body, 1);
         assertEquals(2, released);
+        assertEquals(Set.of("taskId", "phase", "error", "step", "round"), Set.copyOf(failed.propertyNames()));
+        assertEquals("task-1", failed.path("taskId").stringValue());
         assertEquals("CALL_MODEL", failed.path("phase").stringValue());
         assertEquals("TemporaryModelFailure", failed.path("error").stringValue());
         assertEquals(4, failed.path("step").intValue());
+        assertEquals(2, failed.path("round").intValue());
         assertEquals(0, discoveries);
         assertFalse(failed.has("memory"));
         assertFalse(failed.has("result"));
         assertFalse(sentAuthorization);
     }
 
-    /** 即使参数定义不同，执行器也必须在请求模型或发现工具前拒绝重复的 MCP 原名。 */
     @Test
-    void RejectsDuplicateRemoteNameInSuppliedTools() throws Exception {
-        var task = (tools.jackson.databind.node.ObjectNode) mapper.readTree(input);
-        var definitions = task.putArray("mcpTools");
+    @DisplayName("相同 MCP 原名即使参数不同也在发现工具和请求模型前拒绝")
+    void rejectsDuplicateRemoteNameInSuppliedTools() throws Exception {
+        ObjectNode task = (ObjectNode) mapper.readTree(INPUT);
+        ArrayNode definitions = task.putArray("mcpTools");
         definitions.addObject().put("name", "note.read").put("parametersJson", "{\"type\":\"object\"}");
-        definitions.addObject().put("name", "note.read").put("parametersJson", "{\"type\":\"object\",\"properties\":{}}");
-        JsonNode failed = Execute(task.toString(), 1);
+        definitions.addObject().put("name", "note.read")
+                .put("parametersJson", "{\"type\":\"object\",\"properties\":{}}");
+        JsonNode failed = execute(task.toString(), 1);
+        assertEquals(Set.of("taskId", "phase", "error"), Set.copyOf(failed.propertyNames()));
         assertEquals("PREPARE", failed.path("phase").stringValue());
         assertEquals("IllegalArgumentException", failed.path("error").stringValue());
         assertTrue(requests.isEmpty());
@@ -204,18 +224,28 @@ class ExecutorTest implements HttpHandler {
         assertNull(remoteName);
     }
 
-    /** 多项任务或未实现的文件权限均在请求模型前拒绝。 */
     @Test
-    void RejectsExtraTasksAndHostFileAccess() throws Exception {
-        assertEquals("PREPARE", Execute(input + input, 1).path("phase").stringValue());
-        assertEquals("PREPARE", Execute(input.replace("current_time", "read_file"), 1).path("phase").stringValue());
+    @DisplayName("多项任务、额外配置或未授权的主机文件访问均在请求模型前拒绝")
+    void rejectsExtraTasksAndHostFileAccess() throws Exception {
+        JsonNode extra = execute(INPUT + INPUT, 1);
+        assertEquals("PREPARE", extra.path("phase").stringValue());
+        assertEquals(Set.of("phase", "error"), Set.copyOf(extra.propertyNames()));
+        ObjectNode task = (ObjectNode) mapper.readTree(INPUT);
+        task.put("modelUrl", "untrusted");
+        JsonNode unknown = execute(task.toString(), 1);
+        assertEquals("PREPARE", unknown.path("phase").stringValue());
+        assertEquals(Set.of("phase", "error"), Set.copyOf(unknown.propertyNames()));
+        assertEquals("PREPARE", execute(INPUT.replace("current_time", "read_file"), 1).path("phase").stringValue());
         assertTrue(requests.isEmpty());
     }
 
-    /** 单次执行只使用指定的技能、历史和工具，返回调用方待提交的记忆与用量。 */
     @Test
-    void RunsOneTaskWithoutSpringOrDatabase() throws Exception {
-        JsonNode output = Execute(input, 0);
+    @DisplayName("仅使用指定技能、历史和工具，成功后交回待提交的记忆与用量")
+    void runsOneTaskWithoutSpringOrDatabase() throws Exception {
+        JsonNode output = execute(INPUT, 0);
+        assertEquals(Set.of("taskId", "phase", "unconfirmedCost", "result", "memory"),
+                Set.copyOf(output.propertyNames()));
+        assertFalse(output.path("unconfirmedCost").booleanValue());
         assertEquals("FINISH", output.path("phase").stringValue());
         assertEquals("task-1", output.path("taskId").stringValue());
         JsonNode result = output.path("result");
@@ -232,6 +262,6 @@ class ExecutorTest implements HttpHandler {
         JsonNode messages = requests.getLast().path("messages");
         JsonNode tool = messages.path(messages.size() - 1);
         assertEquals("time", tool.path("tool_call_id").stringValue());
-        java.time.OffsetDateTime.parse(tool.path("content").stringValue());
+        OffsetDateTime.parse(tool.path("content").stringValue());
     }
 }

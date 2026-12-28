@@ -15,7 +15,7 @@ abstract class LocalTool implements Tool {
     LocalTool(ToolArguments arguments, String name, String description, String... fields) {
         this.arguments = arguments;
         this.fields = List.of(fields);
-        this.definition = new ToolDefinition(name, description, arguments.LocalSchema(fields).toString());
+        this.definition = new ToolDefinition(name, description, arguments.localSchema(fields).toString());
     }
 
     /** 返回当前工具的定义。 */
@@ -27,7 +27,7 @@ abstract class LocalTool implements Tool {
     /** 解析 argumentsJson，拒绝多余、缺少或类型不对的字段，返回具体操作结果。 */
     @Override
     public final String Execute(String argumentsJson) {
-        ObjectNode parameters = arguments.Parse(argumentsJson);
+        ObjectNode parameters = arguments.parse(argumentsJson);
         if (parameters.size() != fields.size()) {
             throw new ToolFailure("请按工具定义提供所有必填参数，并移除多余参数");
         }
@@ -37,9 +37,9 @@ abstract class LocalTool implements Tool {
                 throw new ToolFailure("工具参数 " + field + " 必须是字符串");
             }
         }
-        return Execute(parameters);
+        return executeValidated(parameters);
     }
 
     /** 使用已校验的 parameters 执行具体操作并返回文本。 */
-    protected abstract String Execute(ObjectNode parameters);
+    protected abstract String executeValidated(ObjectNode parameters);
 }

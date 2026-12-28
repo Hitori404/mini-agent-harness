@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.miniagent.task.mapper.TaskStepMapper">
+    <!-- 用量和 estimated 允许为空，不能以基本类型的零或 false 代替未收到的结果。 -->
+    <resultMap id="stepView" type="com.xq.miniagent.task.StepView">
+        <constructor>
+            <idArg column="step_no" javaType="_int"/>
+            <idArg column="attempt_no" javaType="_int"/>
+            <arg column="round_no" javaType="_int"/>
+            <arg column="step_type" javaType="string"/>
+            <arg column="operation_id" javaType="string"/>
+            <arg column="call_id" javaType="string"/>
+            <arg column="status" javaType="string"/>
+            <arg column="input_tokens" javaType="java.lang.Long"/>
+            <arg column="output_tokens" javaType="java.lang.Long"/>
+            <arg column="estimated" javaType="java.lang.Boolean"/>
+            <arg column="unconfirmed_cost" javaType="_boolean"/>
+            <arg column="started_at" javaType="java.time.LocalDateTime"/>
+            <arg column="finished_at" javaType="java.time.LocalDateTime"/>
+            <arg column="decision" javaType="string"/>
+            <arg column="resolved_at" javaType="java.time.LocalDateTime"/>
+        </constructor>
+    </resultMap>
+
+    <select id="listSteps" resultMap="stepView">
+        SELECT step_no, attempt_no, round_no, step_type, operation_id, call_id, status,
+               input_tokens, output_tokens, estimated, unconfirmed_cost,
+               started_at, finished_at, decision, resolved_at
+        FROM agent_task_step
+        WHERE task_id = #{taskId}
+        ORDER BY step_no, attempt_no
+    </select>
+
+    <update id="failRunning">
+        UPDATE agent_task_step
+        SET status = 'FAILED', finished_at = CURRENT_TIMESTAMP(6)
+        WHERE task_id = #{taskId} AND status = 'RUNNING'
+    </update>
+
+    <!-- 被拒收的模型回复只能写入已知用量，不能在步骤中保留回复正文。 -->
+    <update id="rejectModel">
+        UPDATE agent_task_step
+        SET input_tokens = #{inputTokens,jdbcType=BIGINT},
+            output_tokens = #{outputTokens,jdbcType=BIGINT},
+            estimated = #{estimated}, unconfirmed_cost = #{unconfirmedCost},
+            status = 'FAILED', finished_at = CURRENT_TIMESTAMP(6)
+        WHERE task_id = #{taskId} AND step_type = 'MODEL' AND status = 'RUNNING'
+    </update>
+
+    <!-- 所有单次尝试的更新都带完整唯一键，重试沿用操作编号时仍能隔离旧响应。 -->
+    <sql id="attemptKey">
+        task_id = #{attempt.taskId} AND step_no = #{attempt.stepNo} AND attempt_no = #{attempt.attemptNo}
+    </sql>
+
+    <update id="finish">
+        UPDATE agent_task_step
+        SET status = #{status}, result_json = #{resultJson},
+            input_tokens = #{reply.inputTokens,jdbcType=BIGINT},
+            output_tokens = #{reply.outputTokens,jdbcType=BIGINT},
+            estimated = #{reply.estimated,jdbcType=BOOLEAN},
+            finished_at = CURRENT_TIMESTAMP(6)
+        WHERE <include refid="attemptKey"/> AND status = 'RUNNING'
+    </update>
+
+    <!-- 只有上次进程留下的在途尝试才能按原开始时间恢复退避。 -->
+    <select id="lockRunningStart" resultType="java.time.LocalDateTime">
+        SELECT started_at
+        FROM agent_task_step
+        WHERE <include refid="attemptKey"/> AND status = 'RUNNING'
+        FOR UPDATE
+    </select>
+
+    <select id="selectStatusForUpdate" resultType="string">
+        SELECT status
+        FROM agent_task_step
+        WHERE <include refid="attemptKey"/>
+        FOR UPDATE
+    </select>
+
+    <update id="closeAttempt">
+        UPDATE agent_task_step
+        SET status = #{status}, unconfirmed_cost = #{unconfirmedCost}, finished_at = CURRENT_TIMESTAMP(6)
+        WHERE <include refid="attemptKey"/> AND status = 'RUNNING'
+    </update>
+
+    <!-- 已安排重试的工具也可能失去原有执行身份，此时必须转为待核实。 -->
+    <update id="markUnknown">
+        UPDATE agent_task_step
+        SET status = 'UNKNOWN', finished_at = CURRENT_TIMESTAMP(6)
+        WHERE <include refid="attemptKey"/> AND status IN ('RUNNING', 'RETRY')
+    </update>
+
+    <!-- 只有尚未处理的 UNKNOWN 尝试允许核实，调用方须检查影响行数并同步更新任务。 -->
+    <update id="resolve">
+        UPDATE agent_task_step
+        SET decision = #{decision}, resolution_reason = #{reason}, resolved_at = CURRENT_TIMESTAMP(6),
+            result_json = #{resultJson,jdbcType=VARCHAR}, status = #{status}
+        WHERE <include refid="attemptKey"/> AND status = 'UNKNOWN' AND decision IS NULL
+    </update>
+</mapper>

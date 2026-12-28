@@ -1,5 +1,7 @@
 package com.xq.miniagent.tool;
 
+import lombok.extern.slf4j.Slf4j;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -14,10 +16,12 @@ import java.nio.file.StandardCopyOption;
 /**
  * 管理一次请求的工作区。文件工具只能读写当前会话的文本，技能由各会话共享并只读加载。
  */
+@Slf4j
 final class Workspace {
 
-    private static final int fileLimit = 64 * 1024;
-    private static final int skillLimit = 16 * 1024;
+    private static final int MAX_FILE_SIZE_BYTES = 64 * 1024;
+    private static final int MAX_SKILL_SIZE_BYTES = 16 * 1024;
+
     private final Path workspaceRoot;
     private final Path sessionDirectory;
 
@@ -36,7 +40,7 @@ final class Workspace {
     }
 
     /** 检查实际读写目录。无法确定目录不存在时，禁止将该会话交给新调用者。 */
-    boolean HasSessionDirectory() {
+    boolean hasSessionDirectory() {
         return !Files.notExists(sessionDirectory, LinkOption.NOFOLLOW_LINKS);
     }
 
@@ -46,7 +50,7 @@ final class Workspace {
      * @param skill 技能目录名，留空表示不使用技能
      * @return SKILL.md 原文，未指定技能时返回空字符串
      */
-    String ReadSkill(String skill) {
+    String readSkill(String skill) {
         if (skill == null || skill.isBlank()) {
             return "";
         }
@@ -55,7 +59,7 @@ final class Workspace {
         }
         Path skillFile = workspaceRoot.resolve("skills").resolve(skill).resolve("SKILL.md");
         try {
-            return ReadText(skillFile, skillLimit);
+            return readText(skillFile, MAX_SKILL_SIZE_BYTES);
         } catch (ToolFailure exception) {
             throw new IllegalArgumentException(exception.getMessage(), exception);
         } catch (IOException exception) {
@@ -69,9 +73,9 @@ final class Workspace {
      * @param path 会话目录下的相对路径
      * @return 文件的 UTF-8 文本
      */
-    String ReadFile(String path) {
+    String readFile(String path) {
         try {
-            return ReadText(SessionFile(path), fileLimit);
+            return readText(sessionFile(path), MAX_FILE_SIZE_BYTES);
         } catch (NoSuchFileException exception) {
             throw new ToolFailure("会话文件不存在");
         } catch (IOException exception) {
@@ -86,31 +90,39 @@ final class Workspace {
      * @param content 要保存的文本，可为空字符串
      * @return 写入成功的提示
      */
-    String WriteFile(String path, String content) {
-        Path file = SessionFile(path);
-        if (content.getBytes(StandardCharsets.UTF_8).length > fileLimit) {
+    String writeFile(String path, String content) {
+        Path file = sessionFile(path);
+        if (content.getBytes(StandardCharsets.UTF_8).length > MAX_FILE_SIZE_BYTES) {
             throw new ToolFailure("写入内容超过 64 KiB");
         }
         try {
-            CheckPath(file, true);
-            Path temporary = Files.createTempFile(file.getParent(), ".write-", ".tmp");
-            try {
-                Files.writeString(temporary, content, StandardCharsets.UTF_8, LinkOption.NOFOLLOW_LINKS);
-                try {
-                    Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-                } catch (IOException exception) {
-                    throw new UnknownToolOutcome();
-                }
-            } finally {
-                try {
-                    Files.deleteIfExists(temporary);
-                } catch (IOException cleanup) {
-                    System.getLogger(Workspace.class.getName()).log(System.Logger.Level.WARNING, "临时文件清理失败。");
-                }
-            }
+            checkPath(file, true);
+            writeAtomically(file, content);
             return "已写入 " + path;
         } catch (IOException exception) {
             throw new ToolFailure("写入会话文件失败，请检查目录权限和文件名");
+        }
+    }
+
+    /**
+     * 写临时文件失败时目标未变，只有开始原子替换后才可能产生不能确认的外部写入。
+     * 清理异常不得覆盖原始结果，且日志不得包含路径或文件正文。
+     */
+    private void writeAtomically(Path file, String content) throws IOException {
+        Path temporary = Files.createTempFile(file.getParent(), ".write-", ".tmp");
+        try {
+            Files.writeString(temporary, content, StandardCharsets.UTF_8, LinkOption.NOFOLLOW_LINKS);
+            try {
+                Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException exception) {
+                throw new UnknownToolOutcome();
+            }
+        } finally {
+            try {
+                Files.deleteIfExists(temporary);
+            } catch (IOException cleanup) {
+                log.warn("临时文件清理失败。");
+            }
         }
     }
 
@@ -120,7 +132,7 @@ final class Workspace {
      * @param path 模型指定的相对路径
      * @return 当前会话下的文件路径
      */
-    private Path SessionFile(String path) {
+    private Path sessionFile(String path) {
         String relativePath = path.replace('\\', '/');
         if (relativePath.isBlank() || relativePath.startsWith("/") || relativePath.contains(":")) {
             throw new ToolFailure("文件名必须是会话目录下的相对路径");
@@ -147,7 +159,7 @@ final class Workspace {
      * @param file 已确定所属目录的文件路径
      * @param createDirectories 是否为写操作创建缺失目录
      */
-    private void CheckPath(Path file, boolean createDirectories) throws IOException {
+    private void checkPath(Path file, boolean createDirectories) throws IOException {
         Path current = workspaceRoot;
         // 从工作区根目录开始检查，每次只在已经检查过的目录里进入下一级。
         for (int index = workspaceRoot.getNameCount(); index < file.getNameCount(); index++) {
@@ -174,8 +186,8 @@ final class Workspace {
      * @param byteLimit 允许读取的最大字节数
      * @return 完整文本
      */
-    private String ReadText(Path file, int byteLimit) throws IOException {
-        CheckPath(file, false);
+    private String readText(Path file, int byteLimit) throws IOException {
+        checkPath(file, false);
         try (InputStream input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
             byte[] bytes = input.readNBytes(byteLimit + 1);
             if (bytes.length > byteLimit) {
