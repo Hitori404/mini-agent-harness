@@ -2,6 +2,8 @@ package com.xq.miniagent.task.service.impl;
 
 import com.xq.miniagent.agent.RunState;
 import com.xq.miniagent.common.logging.TraceContext;
+import com.xq.miniagent.sandbox.entity.SandboxBinding;
+import com.xq.miniagent.sandbox.mapper.SandboxBindingMapper;
 import com.xq.miniagent.task.TaskRecord;
 import com.xq.miniagent.task.mapper.StepAttempt;
 import com.xq.miniagent.task.mapper.TaskMapper;
@@ -10,9 +12,11 @@ import com.xq.miniagent.task.service.StepJournalService;
 import com.xq.miniagent.task.service.TaskQueueService;
 import com.xq.miniagent.task.service.TaskRecoveryService;
 import com.xq.miniagent.task.service.TaskRetryService;
+import com.xq.miniagent.tool.ToolResult;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.LocalDateTime;
 
@@ -25,6 +29,8 @@ public class TaskRecoveryServiceImpl implements TaskRecoveryService {
     private final TaskQueueService queue;
     private final StepJournalService journal;
     private final TaskRetryService retry;
+    private final SandboxBindingMapper bindings;
+    private final ObjectMapper mapper;
 
     /** {@inheritDoc} 已登记但没有结果的尝试必须先锁定并以原开始时间计算退避。 */
     @Override
@@ -42,9 +48,23 @@ public class TaskRecoveryServiceImpl implements TaskRecoveryService {
                 tasks.requeue(taskId);
             } else if (state.phase() == RunState.Phase.CALL_MODEL) {
                 retry.retry(task, true, startedAt);
+            } else if (hasWriteReceipt(task, state)) {
+                String path = mapper.readTree(state.Call().argumentsJson()).get("path").stringValue();
+                ToolResult result = new ToolResult(state.Call().id(), true, "已写入 " + path);
+                journal.save(state.AfterTool(result, "write_file"));
+                tasks.requeue(taskId);
             } else {
                 retry.handleLostTool(task, startedAt);
             }
         }
+    }
+
+    /** 仅恢复原子替换后已经提交了回执的同一次写入。仅文件内容相同不足以证明本次曾执行。 */
+    private boolean hasWriteReceipt(TaskRecord task, RunState state) {
+        if (!"write_file".equals(state.Call().name())) {
+            return false;
+        }
+        SandboxBinding binding = bindings.selectById(task.sessionId());
+        return binding != null && binding.hasReceipt(state.ExecutionContext());
     }
 }

@@ -27,6 +27,11 @@ abstract class LocalTool implements Tool {
     /** 解析 argumentsJson，拒绝多余、缺少或类型不对的字段，返回具体操作结果。 */
     @Override
     public final String Execute(String argumentsJson) {
+        return executeValidated(validate(argumentsJson));
+    }
+
+    /** HTTP 与直接调用共用严格的参数检查，验证本身不执行操作。 */
+    final ObjectNode validate(String argumentsJson) {
         ObjectNode parameters = arguments.parse(argumentsJson);
         if (parameters.size() != fields.size()) {
             throw new ToolFailure("请按工具定义提供所有必填参数，并移除多余参数");
@@ -37,7 +42,7 @@ abstract class LocalTool implements Tool {
                 throw new ToolFailure("工具参数 " + field + " 必须是字符串");
             }
         }
-        return executeValidated(parameters);
+        return parameters;
     }
 
     /** 使用已校验的 parameters 执行具体操作并返回文本。 */

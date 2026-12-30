@@ -4,8 +4,10 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.AppenderBase;
-import com.xq.miniagent.agent.ResumableAgent;
+import com.xq.miniagent.agent.ReActAgent;
 import com.xq.miniagent.agent.RunState;
+import com.xq.miniagent.sandbox.service.SessionSandboxService;
+import com.xq.miniagent.tool.ExampleRunResourceProvider;
 import com.xq.miniagent.common.logging.TraceContext;
 import com.xq.miniagent.task.TaskRecord;
 import com.xq.miniagent.task.service.StepJournalService;
@@ -38,9 +40,10 @@ import static org.mockito.Mockito.when;
 class TaskSchedulerTest {
     private final TaskExecutionService execution = mock(TaskExecutionService.class);
     private final TaskRetryService retry = mock(TaskRetryService.class);
-    private final ResumableAgent agent = mock(ResumableAgent.class);
+    private final ReActAgent agent = mock(ReActAgent.class);
     private final TaskScheduler scheduler = new TaskScheduler(execution, mock(TaskRecoveryService.class), retry,
-            mock(StepJournalService.class), agent, new ObjectMapper());
+            mock(StepJournalService.class), agent, new ObjectMapper(),
+            mock(SessionSandboxService.class), mock(ExampleRunResourceProvider.class));
 
     @Test
     @DisplayName("提交故障只暂停任务，日志保留受理编号和任务编号且不泄露底层消息")
@@ -53,7 +56,7 @@ class TaskSchedulerTest {
         RunState finished = mock(RunState.class);
         when(execution.listDue()).thenReturn(List.of(task.taskId()));
         when(execution.claim(task.taskId())).thenReturn(task);
-        when(agent.Resume(any(), eq(task.taskId()), any())).thenReturn(finished);
+        when(agent.resumeWithResources(any(), eq(task.taskId()), any(), any())).thenReturn(finished);
         doThrow(new IllegalStateException("private-data")).when(execution).complete(task, finished);
 
         List<ILoggingEvent> failures = scanAndCollectErrors();

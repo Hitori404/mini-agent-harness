@@ -1,17 +1,26 @@
 package com.xq.miniagent;
 
+import com.alibaba.opensandbox.sandbox.SandboxManager;
+import com.alibaba.opensandbox.sandbox.config.ConnectionConfig;
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxNotFoundException;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import com.xq.miniagent.sandbox.OpenSandboxGateway;
+import com.xq.miniagent.sandbox.SandboxGateway;
+import com.xq.miniagent.sandbox.TestSandboxGateway;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -30,6 +39,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
+import java.time.Duration;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Queue;
@@ -43,6 +55,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -90,10 +103,20 @@ class AgentHttpIT implements HttpHandler {
     private volatile int remoteFailure;
     private volatile boolean invalidCursor;
     private volatile boolean duplicateRemotePage;
+    private final TestSandboxGateway sandbox = new TestSandboxGateway();
+    private boolean realSandbox;
+    private String idle = "30m";
+    private String interval = "5m";
+    private String ttl = "60m";
+    private int waitMillis;
+    private int retryMillis = 200;
+    private int contextTokens = 8192;
 
     /** 在本机随机端口提供模型服务并启动示例。 */
     @BeforeEach
-    void startServers() throws IOException {
+    void startServers(TestInfo test) throws IOException {
+        realSandbox = test.getTags().contains("sandbox") && "true".equals(System.getenv("AGENT_TEST_SANDBOX"));
+        waitMillis = realSandbox ? 30000 : 900;
         upstream = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         upstream.createContext("/", this);
         upstream.setExecutor(upstreamWorkers);
@@ -104,13 +127,23 @@ class AgentHttpIT implements HttpHandler {
     /** 启动新实例，沿用本次测试的专用数据库和工作区。 */
     private void startApplication() {
         String base = "http://127.0.0.1:" + upstream.getAddress().getPort();
-        application = SpringApplication.run(MiniAgentHarnessApplication.class,
-                "--agent.retry-delay-ms=200", "--agent.wait-ms=900",
+        SpringApplication app = new SpringApplication(MiniAgentHarnessApplication.class);
+        app.addInitializers(context -> ((GenericApplicationContext) context).registerBean(
+                "sandboxDouble", SandboxGateway.class, () -> {
+                    if (realSandbox) {
+                        sandbox.use(context.getBean(OpenSandboxGateway.class));
+                    }
+                    return sandbox;
+                }, bean -> bean.setPrimary(true)));
+        application = app.run(
+                "--agent.retry-delay-ms=" + retryMillis, "--agent.wait-ms=" + waitMillis,
+                "--agent.sandbox.delay=50ms", "--agent.sandbox.idle=" + idle,
+                "--agent.sandbox.interval=" + interval, "--agent.sandbox.ttl=" + ttl,
                 "--agent.scheduling=" + scheduling, "--agent.scan-ms=50",
                 "--server.port=0", "--agent.api-key=old-shared", "--agent.admin-key=manager",
                 "--agent.callers=alice=caller,bob=visitor,third=third\"secret",
                 "--spring.datasource.url=" + System.getenv("AGENT_TEST_DB_URL"),
-                "--agent.checkpoint-bytes=" + checkpointBytes,
+                "--agent.checkpoint-bytes=" + checkpointBytes, "--agent.context-tokens=" + contextTokens,
                 "--agent.workspace=" + workspace, "--agent.model.url=" + base + "/chat",
                 "--agent.model.name=local", "--agent.model.api-key=local", "--agent.mcp-url=" + base + mcpPath);
         int port = ((WebServerApplicationContext) application).getWebServer().getPort();
@@ -125,6 +158,7 @@ class AgentHttpIT implements HttpHandler {
             try {
                 if (application != null) {
                     application.close();
+                    sandbox.cleanup();
                 }
             } finally {
                 if (upstream != null) {
@@ -189,7 +223,8 @@ class AgentHttpIT implements HttpHandler {
     }
 
     @Test
-    @DisplayName("本地读写和远端调用的结果按原调用编号配对")
+    @Tag("sandbox")
+    @DisplayName("沙箱读写和时间、宿主技能和远端调用按原调用编号配对")
     void combinesLocalAndRemoteTools() throws Exception {
         Path skill = Files.createDirectories(workspace.resolve("skills/review"));
         Files.writeString(skill.resolve("SKILL.md"), "先给结论");
@@ -198,19 +233,25 @@ class AgentHttpIT implements HttpHandler {
                 {"id":"a","type":"function","function":{"name":"write_file",\
                 "arguments":"{\\"path\\":\\"a.txt\\",\\"content\\":\\"笔记\\"}"}},
                 {"id":"b","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":\\"a.txt\\"}"}},
-                {"id":"c","type":"function","function":{"name":"mcp_note_read","arguments":"{}"}}
+                {"id":"c","type":"function","function":{"name":"mcp_note_read","arguments":"{}"}},
+                {"id":"d","type":"function","function":{"name":"current_time","arguments":"{}"}}
                 ]}}]}
                 """;
         JsonNode result = run(sessionId, "写入笔记并查询", "review", 200);
-        assertEquals(5, result.path("steps").size());
+        assertEquals(6, result.path("steps").size());
         JsonNode messages = lastInput.path("messages");
         assertTrue(messages.path(0).path("content").stringValue().contains("先给结论"));
-        assertEquals(3, messages.path(2).path("tool_calls").size());
+        assertEquals(4, messages.path(2).path("tool_calls").size());
         assertEquals("a", messages.path(3).path("tool_call_id").stringValue());
         assertEquals("b", messages.path(4).path("tool_call_id").stringValue());
         assertEquals("笔记", messages.path(4).path("content").stringValue());
         assertEquals("c", messages.path(5).path("tool_call_id").stringValue());
         assertEquals("远程笔记", messages.path(5).path("content").stringValue());
+        assertEquals("d", messages.path(6).path("tool_call_id").stringValue());
+        OffsetDateTime time = OffsetDateTime.parse(messages.path(6).path("content").stringValue());
+        assertEquals(ZoneId.systemDefault().getRules().getOffset(time.toInstant()), time.getOffset());
+        String id = instance(sessionId);
+        assertEquals(List.of(id + "/WRITE", id + "/READ", id + "/CLOCK"), sandbox.calls);
         assertEquals("note.read", remoteName);
         assertEquals(1, released);
     }
@@ -365,22 +406,31 @@ class AgentHttpIT implements HttpHandler {
 
     @Test
     @DisplayName("未分配归属的任务暂停到管理员确认后再执行")
+    @Tag("sandbox")
     void pausesUnassignedSessionBeforeDispatch() throws Exception {
         stopScheduling();
         String body = requestBody(sessionId, "旧任务");
         JsonNode pending = api("tasks", "caller", "old", body, 202);
         JdbcTemplate jdbc = currentJdbc();
         jdbc.update("UPDATE agent_session_owner SET owner_id=NULL WHERE session_id=?", sessionId);
+        String disabled = sessionId + "D";
+        JsonNode disabledTask = api("tasks", "caller", "disabled", requestBody(disabled, "停用"), 202);
+        jdbc.update("UPDATE agent_session_owner SET owner_id='disabled' WHERE session_id=?", disabled);
         restart();
         api("tasks", "visitor", "old", body, 404);
         api("tasks/" + pending.path("taskId").stringValue(), "caller", null, null, 404);
         run(sessionId.toLowerCase(), "可执行", null, 200);
-        assertEquals(1, requests.get());
-        assertEquals(1, released);
+        assertEquals(1, sandbox.creations.get());
+        assertEquals("PENDING", currentJdbc().queryForObject("SELECT status FROM agent_task WHERE task_id=?",
+                String.class, disabledTask.get("taskId").stringValue()));
+        currentJdbc().update("UPDATE agent_session_owner SET owner_id='alice' WHERE session_id=?", disabled);
+        awaitStatus(disabledTask, "SUCCEEDED");
+        assertEquals(2, requests.get());
+        assertEquals(2, released);
         currentJdbc().update(
                 "UPDATE agent_session_owner SET owner_id='alice' WHERE session_id=?", sessionId);
         awaitStatus(pending, "SUCCEEDED");
-        assertEquals(2, requests.get());
+        assertEquals(3, requests.get());
     }
 
     @Test
@@ -455,6 +505,7 @@ class AgentHttpIT implements HttpHandler {
 
     @Test
     @DisplayName("同一会话的幂等键只受理一次，重复和冲突不占序号")
+    @Tag("sandbox")
     void acceptsOncePerSessionAndKey() throws Exception {
         stopScheduling();
         String body = requestBody(sessionId, "学习");
@@ -479,6 +530,7 @@ class AgentHttpIT implements HttpHandler {
                 .path("sequenceNo").longValue());
         cancelPending(sessionId);
         cancelPending(sessionId.toLowerCase());
+        assertEquals(0, sandbox.creations.get());
     }
 
     /** 在后台向 path 提交携带同一 token 的请求 body，返回待检查的 HTTP 响应。 */
@@ -540,7 +592,7 @@ class AgentHttpIT implements HttpHandler {
     /** 按任务 task 轮询直到出现 status，超时报告最后一次观察。 */
     private JsonNode awaitStatus(JsonNode task, String status) throws Exception {
         String path = taskPath(task);
-        long deadline = System.nanoTime() + 10_000_000_000L;
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(realSandbox ? 45 : 10);
         JsonNode current;
         // 通过公开状态观察调度，避免假设数据库或线程的执行速度。
         do {
@@ -671,6 +723,7 @@ class AgentHttpIT implements HttpHandler {
     }
 
     @Test
+    @Tag("sandbox")
     @DisplayName("只允许在首次领取之前取消任务")
     void cancelsOnlyBeforeFirstClaim() throws Exception {
         stopScheduling();
@@ -686,8 +739,10 @@ class AgentHttpIT implements HttpHandler {
         assertEquals("CANCELLED", api("run", "caller", "first", body, 200).get("status").stringValue());
         api(taskPath(tail) + "/cancel", "caller", null, "{}", 200);
         assertEquals(0, requests.get());
+        assertEquals(0, sandbox.creations.get());
         restart();
         awaitStatus(next, "SUCCEEDED");
+        assertEquals(1, sandbox.creations.get());
         api(taskPath(next) + "/cancel", "caller", null, "{}", 409);
         assertEquals(1, requests.get());
         assertEquals(0, writes.get());
@@ -788,6 +843,418 @@ class AgentHttpIT implements HttpHandler {
             assertEquals(action.equals("UPDATE"), result.get("unconfirmedCost").booleanValue());
             assertEquals(action.equals("INSERT") ? 1 : 2, listSteps(task).size());
             jdbc = currentJdbc();
+        }
+    }
+
+    /** 通过同一个模型协议发送内置工具，不向业务接口公开沙箱编号。 */
+    private void planFile(String text) {
+        ObjectNode args = mapper.createObjectNode().put("path", "plan.md");
+        if (text != null) {
+            args.put("content", text);
+        }
+        planTool(text == null ? "read_file" : "write_file", args);
+    }
+
+    private void planTool(String name, ObjectNode args) {
+        ObjectNode response = mapper.createObjectNode();
+        ObjectNode call = response.putArray("choices").addObject().putObject("message").put("role", "assistant")
+                .putArray("tool_calls").addObject().put("id", "note").put("type", "function");
+        call.putObject("function").put("name", name).put("arguments", args.toString());
+        pendingCalls = response.toString();
+    }
+
+    private Path planPath(String session) {
+        return workspace.resolve("sessions").resolve(HexFormat.of().formatHex(session.getBytes(StandardCharsets.UTF_8)))
+                .resolve("plan.md");
+    }
+
+    private String instance(String session) {
+        return currentJdbc().queryForObject("SELECT sandbox_id FROM agent_session_sandbox WHERE session_id=?",
+                String.class, session);
+    }
+
+    private void awaitCondition(BooleanSupplier condition) throws InterruptedException {
+        long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(realSandbox ? 45 : 10);
+        while (System.nanoTime() < limit) {
+            if (condition.getAsBoolean()) {
+                return;
+            }
+            TimeUnit.MILLISECONDS.sleep(30);
+        }
+        assertTrue(condition.getAsBoolean());
+    }
+
+    @Test
+    @Tag("sandbox")
+    @DisplayName("跨入口复用实例，大小写会话分别保存文件，越权不能接管")
+    void sandboxReusesOnlySameSession() throws Exception {
+        planFile("已确认");
+        JsonNode first = api("run", "caller", "write", requestBody(sessionId, "写"), 200);
+        String id = instance(sessionId);
+        assertFalse(first.toString().contains(id));
+        planFile(null);
+        JsonNode next = api("tasks", "caller", "read", requestBody(sessionId, "读"), 202);
+        awaitStatus(next, "SUCCEEDED");
+        assertEquals(id, instance(sessionId));
+        assertEquals(List.of(id + "/WRITE", id + "/READ"), sandbox.calls);
+        assertTrue(lastInput.toString().contains("已确认"));
+        assertFalse(lastInput.toString().contains(id));
+        String second = sessionId.toLowerCase(java.util.Locale.ROOT);
+        planFile("另一个版本");
+        run(second, "写", null, 200);
+        assertNotEquals(id, instance(second));
+        assertEquals("已确认", Files.readString(planPath(sessionId)));
+        assertEquals("另一个版本", Files.readString(planPath(second)));
+        api("tasks", "visitor", "read", requestBody(sessionId, "读"), 404);
+        assertEquals(2, sandbox.creations.get());
+        assertEquals(id, instance(sessionId));
+    }
+
+    @Test
+    @Tag("sandbox")
+    @DisplayName("沙箱不可用仅重试两次，隔离拒绝不重试，纯对话和写入均不请求模型")
+    void sandboxFailsClosedBeforeChat() throws Exception {
+        for (boolean offline : List.of(true, false)) {
+            sandbox.offline = offline;
+            sandbox.unsafe = !offline;
+            int before = sandbox.attempts.get();
+            run(sessionId + offline, "对话", null, 502);
+            planFile("不应写入");
+            JsonNode failed = run(sessionId + offline + "B", "写", null, 502);
+            assertEquals("FAILED", awaitStatus(failed, "FAILED").path("status").stringValue());
+            assertEquals(offline ? 6 : 2, sandbox.attempts.get() - before);
+            assertFalse(Files.exists(planPath(sessionId + offline + "B")));
+            assertEquals(0, requests.get());
+            assertTrue(sandbox.calls.isEmpty());
+        }
+    }
+
+    @Test
+    @Tag("sandbox")
+    @DisplayName("创建响应丢失时只按原标识查询，清理失败且未确认停用时不重建")
+    void sandboxReconcilesBeforeReplacement() throws Exception {
+        sandbox.loseCreate = true;
+        sandbox.hideInstances = true;
+        JsonNode task = api("tasks", "caller", "first", requestBody(sessionId, "创建"), 202);
+        awaitCondition(() -> sandbox.creations.get() == 1);
+        awaitStatus(task, "PENDING");
+        assertEquals(0, requests.get());
+        run(sessionId + "B", "独立会话", null, 200);
+        assertEquals(2, sandbox.creations.get());
+        sandbox.dirty = true;
+        sandbox.refuseDelete = true;
+        sandbox.hideInstances = false;
+        awaitStatus(task, "SUCCEEDED");
+        String first = instance(sessionId);
+        JsonNode next = api("tasks", "caller", "next", requestBody(sessionId, "交接"), 202);
+        awaitCondition(() -> currentJdbc().queryForObject(
+                "SELECT started FROM agent_task WHERE task_id=?", Boolean.class, next.get("taskId").stringValue()));
+        assertEquals(2, sandbox.creations.get());
+        assertEquals(2, requests.get());
+        sandbox.dirty = false;
+        sandbox.refuseDelete = false;
+        awaitStatus(next, "SUCCEEDED");
+        assertNotEquals(first, instance(sessionId));
+        assertEquals(3, sandbox.creations.get());
+    }
+
+    @Test
+    @Tag("sandbox")
+    @DisplayName("重启重连原实例，空闲回收后保留文件和历史且不重复写入")
+    void sandboxReconnectsAndExpires() throws Exception {
+        planFile("重启后仍可读");
+        run(sessionId, "记住：写入前一项", null, 200);
+        String id = instance(sessionId);
+        restart();
+        planFile(null);
+        run(sessionId, "重连", null, 200);
+        assertEquals(id, instance(sessionId));
+        assertTrue(lastInput.toString().contains("写入前一项"));
+        idle = "1s";
+        interval = "300ms";
+        restart();
+        awaitCondition(() -> currentJdbc().queryForObject(
+                "SELECT COUNT(*) FROM agent_session_sandbox WHERE session_id=?", Integer.class, sessionId) == 0);
+        planFile(null);
+        run(sessionId, "回收后重建", null, 200);
+        assertNotEquals(id, instance(sessionId));
+        assertTrue(lastInput.toString().contains("重启后仍可读"));
+        assertTrue(lastInput.toString().contains("本会话的长期记忆"));
+        assertTrue(lastInput.toString().contains("写入前一项"));
+        assertEquals(1L, sandbox.calls.stream().filter(call -> call.endsWith("/WRITE")).count());
+        assertEquals(3, countTurns(currentJdbc()));
+    }
+
+    @Test
+    @Tag("sandbox")
+    @DisplayName("文件已保存但写入回执登记失败时只阻塞本会话，补录后不重写")
+    @EnabledIfEnvironmentVariable(named = "AGENT_TEST_FAULTS", matches = "true")
+    void sandboxConfirmsOnlyOnce() throws Exception {
+        String trigger = "receipt_" + sessionId.replace("-", "");
+        currentJdbc().execute("CREATE TRIGGER " + trigger + " BEFORE UPDATE ON agent_session_sandbox FOR EACH ROW "
+                + "BEGIN IF NEW.session_id='" + sessionId + "' AND NEW.write_task IS NOT NULL "
+                + "THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test'; END IF; END");
+        JsonNode task;
+        try {
+            planFile("仅一次");
+            task = run(sessionId, "回执丢失", null, 202);
+        } finally {
+            currentJdbc().execute("DROP TRIGGER " + trigger);
+        }
+        assertEquals("仅一次", Files.readString(planPath(sessionId)));
+        assertEquals("UNKNOWN", task.path("status").stringValue());
+        JsonNode next = api("tasks", "caller", "next", requestBody(sessionId, "等待"), 202);
+        run(sessionId + "B", "独立", null, 200);
+        awaitStatus(next, "PENDING");
+        restart();
+        awaitStatus(task, "UNKNOWN");
+        String confirmation = attachAttempt(task, """
+                {"decision":"CONFIRM","reason":"确认保存","result":"已保存"}
+                """);
+        api(taskPath(task) + "/resolve", "manager", null, confirmation, 200);
+        awaitStatus(task, "SUCCEEDED");
+        awaitStatus(next, "SUCCEEDED");
+        assertEquals(1, sandbox.calls.size());
+        assertEquals("CONFIRM", listSteps(task).get(1).path("decision").stringValue());
+    }
+
+    @Test
+    @Tag("sandbox")
+    @DisplayName("写入回执已提交而步骤中断时，恢复补齐步骤并保持一次写入")
+    @EnabledIfEnvironmentVariable(named = "AGENT_TEST_FAULTS", matches = "true")
+    void sandboxUsesCommittedReceipt() throws Exception {
+        JsonNode task = interruptTools("UPDATE", 2);
+        restart();
+        awaitStatus(task, "SUCCEEDED");
+        assertEquals(5, listSteps(task).size());
+        assertEquals(1L, sandbox.calls.stream().filter(call -> call.endsWith("/WRITE")).count());
+        assertEquals(1, writes.get());
+    }
+
+    @Test
+    @Tag("sandbox")
+    @DisplayName("保存后模型失败仍保留文件，保存前绑定变化时拒绝旧实例结果")
+    void sandboxRejectsLateWrite() throws Exception {
+        planFile("已保存");
+        followingReply = "{\"choices\":[]}";
+        run(sessionId, "模型异常", null, 502);
+        Path target = planPath(sessionId);
+        assertEquals("已保存", Files.readString(target));
+        String id = instance(sessionId);
+        String replacement = UUID.randomUUID().toString();
+        sandbox.beforePublish = () -> currentJdbc().update(
+                "UPDATE agent_session_sandbox SET sandbox_id=? WHERE session_id=?", replacement, sessionId);
+        planFile("来自旧连接");
+        JsonNode lost = run(sessionId, "迟到", null, 202);
+        assertEquals("UNKNOWN", lost.path("status").stringValue());
+        assertEquals("已保存", Files.readString(target));
+        sandbox.beforePublish = null;
+        currentJdbc().update("UPDATE agent_session_sandbox SET sandbox_id=? WHERE session_id=?", id, sessionId);
+        terminate(lost);
+        planFile(null);
+        run(sessionId, "重新读取", null, 200);
+        assertTrue(lastInput.toString().contains("已保存"));
+        assertFalse(lastInput.toString().contains("来自旧连接"));
+    }
+
+    private void terminate(JsonNode task) throws Exception {
+        String decision = attachAttempt(task, """
+                {"decision":"TERMINATE","reason":"核实后终止"}
+                """);
+        api(taskPath(task) + "/resolve", "manager", null, decision, 200);
+        awaitStatus(task, "FAILED");
+    }
+
+    @Test
+    @Tag("sandbox")
+    @DisplayName("容器返回中断不保存草稿，人工重试沿用操作号，过期决定无效，终止才放行")
+    void sandboxRetriesOnlyWithEvidence() throws Exception {
+        planFile("未发布");
+        sandbox.loseWrite = true;
+        JsonNode lost = run(sessionId, "保存前中断", null, 202);
+        assertEquals("UNKNOWN", lost.path("status").stringValue());
+        assertFalse(Files.exists(planPath(sessionId)));
+        String path = taskPath(lost) + "/resolve";
+        JsonNode next = api("tasks", "caller", "next", requestBody(sessionId, "继续"), 202);
+        String retry = attachAttempt(lost, """
+                {"decision":"RETRY","reason":"核实未保存","notExecuted":true,"executionStopped":true,"safeToRetry":true}
+                """);
+        for (String key : List.of("notExecuted", "executionStopped", "safeToRetry")) {
+            ObjectNode unsafe = (ObjectNode) mapper.readTree(retry);
+            api(path, "manager", null, unsafe.put(key, false).toString(), 400);
+        }
+        api(path, "manager", null, retry, 200);
+        awaitStatus(lost, "UNKNOWN");
+        JsonNode steps = listSteps(lost);
+        assertEquals(steps.get(1).get("operationId"), steps.get(2).get("operationId"));
+        assertEquals(2, steps.get(2).get("attemptNo").intValue());
+        api(path, "manager", null, retry, 409);
+        awaitStatus(next, "PENDING");
+        terminate(lost);
+        awaitStatus(next, "SUCCEEDED");
+        assertFalse(Files.exists(planPath(sessionId)));
+        assertEquals(2, sandbox.calls.size());
+    }
+
+    @Test
+    @Tag("sandbox")
+    @DisplayName("按 UTF-8 精确限制 64 KiB，链接和非法参数均在传往容器前拒绝")
+    void sandboxLimitsFilesAndPaths() throws Exception {
+        contextTokens = 200000;
+        restart();
+        String text = "读".repeat(21845) + "!";
+        assertEquals(65536, text.getBytes(StandardCharsets.UTF_8).length);
+        planFile(text);
+        run(sessionId, "写边界", null, 200);
+        Path file = planPath(sessionId);
+        assertEquals(text, Files.readString(file));
+        planFile(null);
+        run(sessionId, "读边界", null, 200);
+        assertTrue(lastInput.toString().contains(text));
+        Files.write(file.resolveSibling("binary"), new byte[]{(byte) 0xff});
+        Files.writeString(file.resolveSibling("sensitive"), "old-shared");
+        Path link = file.resolveSibling("alias");
+        Path outside = Files.createDirectory(workspace.resolve("outside"));
+        Files.writeString(outside.resolve("note"), "不可见");
+        linkDirectory(link, outside);
+        try {
+            ObjectNode response = mapper.createObjectNode();
+            ArrayNode calls = response.putArray("choices").addObject().putObject("message")
+                    .put("role", "assistant").putArray("tool_calls");
+            for (ObjectNode args : List.of(mapper.createObjectNode(), mapper.createObjectNode().put("path", 7),
+                    mapper.createObjectNode().put("path", "/absolute"),
+                    mapper.createObjectNode().put("path", "../escape"),
+                    mapper.createObjectNode().put("path", "binary"),
+                    mapper.createObjectNode().put("path", "sensitive"),
+                    mapper.createObjectNode().put("path", "alias/note"),
+                    mapper.createObjectNode().put("path", "plan.md").put("sandboxId", "foreign"),
+                    mapper.createObjectNode().put("path", "plan.md").put("content", text + "!"))) {
+                String name = args.has("content") ? "write_file" : "read_file";
+                calls.addObject().put("id", "invalid" + calls.size()).put("type", "function").putObject("function")
+                        .put("name", name).put("arguments", args.toString());
+            }
+            pendingCalls = response.toString();
+            run(sessionId, "拒绝非法操作", null, 200);
+            int rejected = 0;
+            for (JsonNode message : lastInput.path("messages")) {
+                if ("tool".equals(message.path("role").stringValue())) {
+                    assertTrue(message.path("content").stringValue().contains("工具执行失败"));
+                    rejected++;
+                }
+            }
+            assertEquals(9, rejected);
+            assertEquals(2, sandbox.calls.size());
+            assertEquals(text, Files.readString(file));
+            assertFalse(lastInput.toString().contains("不可见"));
+            assertFalse(lastInput.toString().contains("old-shared"));
+        } finally {
+            Files.deleteIfExists(link);
+        }
+    }
+
+    /** Windows 普通账号无需创建符号链接的特权即可建立目录联接。只操作本次临时目录。 */
+    private void linkDirectory(Path link, Path outside) throws Exception {
+        if (!System.getProperty("os.name").startsWith("Windows")) {
+            Files.createSymbolicLink(link, outside);
+            return;
+        }
+        ProcessBuilder builder = new ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive",
+                "-Command", "New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_DIR -ErrorAction Stop");
+        builder.environment().put("TEST_LINK", link.toString());
+        builder.environment().put("TEST_DIR", outside.toString());
+        assertEquals(0, builder.start().waitFor());
+        assertEquals(outside.toRealPath(), link.toRealPath());
+    }
+
+    @Test
+    @Tag("sandbox")
+    @DisplayName("同步超时、运行或等待重试时仍续期，回收前的新任务复用原实例")
+    void sandboxRenewsWhileQueued() throws Exception {
+        waitMillis = 300;
+        retryMillis = 4500;
+        idle = "1s";
+        interval = "500ms";
+        ttl = "60s";
+        restart();
+        pauseMessage = "耗时请求";
+        JsonNode task = run(sessionId, pauseMessage, null, 202);
+        assertTrue(paused.await(realSandbox ? 30 : 5, TimeUnit.SECONDS));
+        String id = instance(sessionId);
+        int running = sandbox.renewals.get();
+        awaitCondition(() -> sandbox.renewals.get() >= running + 3);
+        awaitStatus(task, "RUNNING");
+        failures.add(429);
+        release.countDown();
+        awaitStatus(task, "PENDING");
+        int waiting = sandbox.renewals.get();
+        awaitCondition(() -> sandbox.renewals.get() >= waiting + 3);
+        awaitStatus(task, "PENDING");
+        awaitStatus(task, "SUCCEEDED");
+        JsonNode follow = api("tasks", "caller", "again", requestBody(sessionId, "下一项"), 202);
+        awaitStatus(follow, "SUCCEEDED");
+        assertEquals(id, instance(sessionId));
+        assertEquals(1, sandbox.creations.get());
+        assertEquals(3, requests.get());
+    }
+
+    @Test
+    @Tag("sandbox")
+    @EnabledIfEnvironmentVariable(named = "AGENT_TEST_SANDBOX", matches = "true")
+    @DisplayName("队列清空前补足空闲租期，长期停机后实例到期也不解除待核实的写入")
+    void sandboxExpiresDuringDowntime() throws Exception {
+        idle = "10s";
+        interval = "4s";
+        ttl = "60s";
+        restart();
+        String blocked = sessionId + "B";
+        sandbox.loseWrite = true;
+        planFile("未核实");
+        JsonNode lost = run(blocked, "丢失响应", null, 202);
+        awaitStatus(lost, "UNKNOWN");
+        String oldId = instance(blocked);
+        int before = sandbox.renewals.get();
+        awaitCondition(() -> sandbox.renewals.get() > before);
+        sandbox.loseWrite = false;
+        pauseMessage = "即将清空";
+        JsonNode task = api("tasks", "caller", "finish", requestBody(sessionId, pauseMessage), 202);
+        assertTrue(paused.await(30, TimeUnit.SECONDS));
+        String id = instance(sessionId);
+        URI url = URI.create(System.getenv("AGENT_SANDBOX_URL"));
+        ConnectionConfig config = ConnectionConfig.builder().domain(url.getAuthority()).protocol(url.getScheme())
+                .apiKey(System.getenv("AGENT_SANDBOX_KEY")).disableMetrics(true).build();
+        try (SandboxManager manager = SandboxManager.builder().connectionConfig(config).build()) {
+            OffsetDateTime shortened = manager.renewSandbox(id, Duration.ofSeconds(5)).getExpiresAt();
+            assertTrue(shortened.isBefore(OffsetDateTime.now().plusSeconds(10)));
+            release.countDown();
+            awaitStatus(task, "SUCCEEDED");
+            assertTrue(manager.getSandboxInfo(id).getExpiresAt().isAfter(OffsetDateTime.now().plusSeconds(10)));
+            application.close();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
+            while (System.nanoTime() < deadline && (!missing(manager, id) || !missing(manager, oldId))) {
+                TimeUnit.SECONDS.sleep(1);
+            }
+            assertTrue(missing(manager, id));
+            assertTrue(missing(manager, oldId));
+        }
+        restart();
+        awaitStatus(lost, "UNKNOWN");
+        assertEquals(1, sandbox.calls.size());
+        JsonNode follow = api("tasks", "caller", "follow", requestBody(blocked, "下一项"), 202);
+        awaitStatus(follow, "PENDING");
+        terminate(lost);
+        awaitStatus(follow, "SUCCEEDED");
+        assertNotEquals(oldId, instance(blocked));
+        assertEquals(1, sandbox.calls.size());
+        assertFalse(Files.exists(planPath(blocked)));
+    }
+
+    /** 只有管理面已确认的 404 能证明服务端回收，其他失败不能当作过期。 */
+    private boolean missing(SandboxManager manager, String id) {
+        try {
+            manager.getSandboxInfo(id);
+            return false;
+        } catch (SandboxNotFoundException missing) {
+            return true;
         }
     }
 
@@ -1109,6 +1576,7 @@ class AgentHttpIT implements HttpHandler {
     }
 
     @Test
+    @Tag("sandbox")
     @DisplayName("重启仅续跑第三项工具并沿用原技能和已有结果")
     @EnabledIfEnvironmentVariable(named = "AGENT_TEST_FAULTS", matches = "true")
     void resumesThirdToolAfterRestart() throws Exception {
@@ -1274,13 +1742,13 @@ class AgentHttpIT implements HttpHandler {
     }
 
     @Test
-    @DisplayName("启动时创建六张表及任务、问答和尝试唯一键")
+    @DisplayName("启动时创建原六张表及会话沙箱绑定，保持任务、问答和尝试唯一键")
     void createsTaskTablesAndUniqueKeys() {
         JdbcTemplate jdbc = currentJdbc();
-        assertEquals(6, jdbc.queryForObject("""
+        assertEquals(7, jdbc.queryForObject("""
                 SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()
                 AND table_name IN ('agent_session','agent_turn','agent_task','agent_task_step',\
-                'agent_session_queue','agent_session_owner')
+                'agent_session_queue','agent_session_owner','agent_session_sandbox')
                 """, Integer.class));
         List<String> keys = jdbc.queryForList("""
                 SELECT GROUP_CONCAT(column_name ORDER BY seq_in_index) FROM information_schema.statistics
@@ -1338,12 +1806,18 @@ class AgentHttpIT implements HttpHandler {
 
     @Test
     @DisplayName("同步异步入口并发提交同键时只执行一次")
+    @Tag("sandbox")
     void concurrentClientsShareOneExecution() throws Exception {
+        waitMillis = 500;
+        restart();
         pauseMessage = "共同提交";
         String body = requestBody(sessionId, pauseMessage);
         CompletableFuture<HttpResponse<String>> sync = startRequest("run", "cross", body);
         CompletableFuture<HttpResponse<String>> async = startRequest("tasks", "cross", body);
-        assertTrue(paused.await(5, TimeUnit.SECONDS));
+        assertTrue(paused.await(realSandbox ? 30 : 5, TimeUnit.SECONDS));
+        api("tasks", "caller", "cross", requestBody(sessionId, "不同"), 409);
+        api("run", "caller", "cross", body.replace("}", ",\"skill\":\"review\"}"), 409);
+        assertEquals(1, sandbox.creations.get());
         assertEquals(202, async.get().statusCode());
         assertEquals(202, sync.get().statusCode());
         JsonNode task = mapper.readTree(async.get().body());

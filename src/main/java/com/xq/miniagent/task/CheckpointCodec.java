@@ -27,11 +27,12 @@ public final class CheckpointCodec {
                            @Value("${agent.api-key}") String shared,
                            @Value("${agent.admin-key}") String admin,
                            @Value("${agent.model.api-key}") String model,
-                           @Value("${spring.datasource.password}") String database) {
+                           @Value("${spring.datasource.password}") String database,
+                           @Value("${agent.sandbox.key:}") String sandbox) {
         this.mapper = mapper;
         this.credentials = credentials;
         this.maxBytes = maxBytes;
-        this.secrets = List.of(shared, admin, model, database);
+        this.secrets = List.of(shared, admin, model, database, sandbox);
     }
 
     /** 读取存量现场，不因重启后调低限制而阻断人工终止。空串表示从未登记。 */

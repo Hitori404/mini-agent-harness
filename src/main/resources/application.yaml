@@ -22,10 +22,18 @@ mybatis-plus:
     banner: false
 
 logging:
+  level:
+    com.alibaba.opensandbox: OFF
   pattern:
     level: "%5p [traceId=%X{traceId:-} taskId=%X{taskId:-}]"
 
 agent:
+  sandbox:
+    url: ${AGENT_SANDBOX_URL:}
+    key: ${AGENT_SANDBOX_KEY:}
+    image: ${AGENT_SANDBOX_IMAGE:}
+    probe: ${AGENT_SANDBOX_PROBE:}
+    interval: ${AGENT_SANDBOX_INTERVAL:5m}
   model:
     url: ${AGENT_MODEL_URL:}
     name: ${AGENT_MODEL_NAME:}

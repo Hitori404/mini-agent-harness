@@ -187,6 +187,12 @@
         WHERE task_id = #{taskId} AND status = 'RUNNING'
     </update>
 
+    <update id="defer">
+        UPDATE agent_task SET status = 'PENDING',
+            next_retry_at = TIMESTAMPADD(MICROSECOND, #{delayMillis} * 1000, CURRENT_TIMESTAMP(6))
+        WHERE task_id = #{taskId} AND status = 'RUNNING'
+    </update>
+
     <update id="markUnknown">
         UPDATE agent_task
         SET status = 'UNKNOWN', error_message = '工具操作结果待核实。'

@@ -1,12 +1,14 @@
 package com.xq.miniagent.tool;
 
+import com.xq.miniagent.sandbox.SandboxLease;
+
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
 /** 一次任务的技能正文 skill、可用工具 tools 和负责远端调用与释放的 session。 */
-record McpResources(String skill, List<Tool> tools, McpSession session) implements RunResources {
+record McpResources(String skill, List<Tool> tools, McpSession session, SandboxLease lease) implements RunResources {
 
     private static final int MAX_MODEL_NAME_LENGTH = 64;
 
@@ -30,7 +32,7 @@ record McpResources(String skill, List<Tool> tools, McpSession session) implemen
             ToolDefinition definition = new ToolDefinition(name, remote.description(), remote.parametersJson());
             tools.add(new McpTool(definition, remote.name(), session, arguments));
         }
-        return new McpResources(skillText, List.copyOf(tools), session);
+        return new McpResources(skillText, List.copyOf(tools), session, null);
     }
 
     /** 同一端点每个原名必须唯一，不能用不同别名掩盖两个无法区分的恢复候选项。 */
@@ -73,6 +75,8 @@ record McpResources(String skill, List<Tool> tools, McpSession session) implemen
     /** 释放已建立的远端会话。 */
     @Override
     public void close() {
-        session.close();
+        try (lease) {
+            session.close();
+        }
     }
 }

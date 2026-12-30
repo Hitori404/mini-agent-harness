@@ -1,5 +1,6 @@
 package com.xq.miniagent.tool;
 
+import com.xq.miniagent.sandbox.SandboxLease;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
@@ -45,16 +46,34 @@ public class ExampleRunResourceProvider implements RunResourceProvider, SessionD
     /** 用 sessionId 确定文件目录，读取指定 skill 并返回本次任务的资源。 */
     @Override
     public RunResources Open(String sessionId, String skill) {
+        return openResources(sessionId, skill, null);
+    }
+
+    /** 仅供已领取的 HTTP 任务使用，接管经核验的本次沙箱，打开失败时立即释放。 */
+    public RunResources openSandbox(String sessionId, String skill, SandboxLease lease) {
+        java.util.Objects.requireNonNull(lease);
+        try {
+            return openResources(sessionId, skill, lease);
+        } catch (RuntimeException failure) {
+            lease.close();
+            throw failure;
+        }
+    }
+
+    private RunResources openResources(String sessionId, String skill, SandboxLease lease) {
         Workspace workspace = workspaceFor(sessionId);
         McpSession mcpSession = new McpSession(mcpUrl, objectMapper);
         try {
             ToolArguments arguments = new ToolArguments(objectMapper);
-            List<Tool> localTools = List.of(new CurrentTimeTool(arguments),
+            List<LocalTool> definitions = List.of(new CurrentTimeTool(arguments),
                     new ReadFileTool(arguments, workspace), new WriteFileTool(arguments, workspace));
+            List<Tool> localTools = definitions.stream()
+                    .<Tool>map(tool -> lease == null ? tool : new SandboxTool(tool, workspace, lease)).toList();
             List<ToolDefinition> remoteTools = mcpSession.listTools();
             String skillText = workspace.readSkill(skill);
             try {
-                return McpResources.bind(skillText, localTools, remoteTools, arguments, mcpSession);
+                McpResources result = McpResources.bind(skillText, localTools, remoteTools, arguments, mcpSession);
+                return lease == null ? result : new McpResources(result.skill(), result.tools(), mcpSession, lease);
             } catch (IllegalArgumentException exception) {
                 // 此处目录来自远端，不能归为提交任务时的参数错误。
                 throw new IllegalStateException("MCP 工具目录无效。", exception);

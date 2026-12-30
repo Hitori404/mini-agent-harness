@@ -18,6 +18,9 @@ public interface TaskExecutionService {
     /** 核对归属、队首、状态和到期时间，竞争失败返回空，成功时返回已提交的运行中任务。 */
     TaskRecord claim(String taskId);
 
+    /** 沙箱状态无法确认时延后核对同一任务，保留队首、检查点及已领取标志。 */
+    void defer(TaskRecord task);
+
     /** 将最终回答、记忆、成功状态和队首交接一起提交。现场失配时抛出冲突并回滚。 */
     void complete(TaskRecord task, RunState state);
 

@@ -4,6 +4,7 @@ import com.xq.miniagent.agent.RunState;
 import com.xq.miniagent.auth.CallerCredentials;
 import com.xq.miniagent.common.exception.BusinessException;
 import com.xq.miniagent.model.RejectedModelReply;
+import com.xq.miniagent.sandbox.SandboxSettings;
 import com.xq.miniagent.session.SessionStore;
 import com.xq.miniagent.task.TaskRecord;
 import com.xq.miniagent.task.enums.TaskErrorCode;
@@ -27,16 +28,19 @@ public class TaskExecutionServiceImpl implements TaskExecutionService {
     private final SessionStore sessions;
     private final ObjectMapper mapper;
     private final Set<String> activeOwners;
+    private final long sandboxDelayMillis;
 
     /** 提取本次启动时允许调度的身份集合，无需在后台携带调用密钥。 */
     public TaskExecutionServiceImpl(TaskMapper tasks, TaskStepMapper steps, TaskQueueService queue,
-                                    SessionStore sessions, ObjectMapper mapper, CallerCredentials credentials) {
+                                    SessionStore sessions, ObjectMapper mapper, CallerCredentials credentials,
+                                    SandboxSettings sandbox) {
         this.tasks = tasks;
         this.steps = steps;
         this.queue = queue;
         this.sessions = sessions;
         this.mapper = mapper;
         this.activeOwners = credentials.activeOwners();
+        this.sandboxDelayMillis = sandbox.delay().toMillis();
     }
 
     /** {@inheritDoc} */
@@ -63,6 +67,16 @@ public class TaskExecutionServiceImpl implements TaskExecutionService {
             return null;
         }
         return tasks.lockTask(taskId);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void defer(TaskRecord task) {
+        queue.requireHead(task);
+        if (tasks.defer(task.taskId(), sandboxDelayMillis) != 1) {
+            throw new BusinessException(TaskErrorCode.NOT_RUNNING);
+        }
     }
 
     /** {@inheritDoc} 关联问答时以受理编号为准，不能使用本次轮询或恢复的追踪编号。 */
