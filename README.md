@@ -54,7 +54,9 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 ## 启动示例
 
-准备 MySQL 8.0.19 或更新版本。首次使用先创建空数据库。应用和集成测试共用一份[建表脚本](src/main/resources/schema.sql)，启动时只创建缺失的表，不自动升级已有表结构。连接账户需有建表、外键、查询、插入和更新权限。
+准备 MySQL 8.0.19 或更新版本。首次使用先创建空数据库。应用和集成测试共用一份[建表脚本](src/main/resources/schema.sql)，启动时只创建缺失的表，不自动升级已有表结构。连接账户需有建表、外键、查询、插入和更新权限，以及对 `agent_session_sandbox` 的删除权限。
+
+HTTP 服务还需要[配置 OpenSandbox](#会话沙箱)。即使只对话，队首任务也会先核实隔离。缺少配置或隔离检查不通过时，任务在请求模型前失败。直接 Java 调用和独立的 `--executor` 无需配置沙箱。
 
 ```sql
 CREATE DATABASE IF NOT EXISTS mini_agent_harness CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
@@ -68,6 +70,10 @@ $env:AGENT_DB_USERNAME = Read-Host 'MySQL 用户名'
 $env:AGENT_DB_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host 'MySQL 密码' -AsSecureString)).Password
 $env:AGENT_MODEL_URL = Read-Host '模型完整 URL'
 $env:AGENT_MODEL_NAME = Read-Host '模型名'
+$env:AGENT_SANDBOX_URL = Read-Host '受信管理服务根地址'
+$env:AGENT_SANDBOX_KEY = [System.Net.NetworkCredential]::new('', (Read-Host '独立的沙箱管理密钥' -AsSecureString)).Password
+$env:AGENT_SANDBOX_IMAGE = Read-Host '核准的 Python 镜像'
+$env:AGENT_SANDBOX_PROBE = Read-Host '隔离对照目标 IPv4:端口'
 $aliceKey = [System.Net.NetworkCredential]::new('', (Read-Host 'alice 的独立密钥' -AsSecureString)).Password
 $bobKey = [System.Net.NetworkCredential]::new('', (Read-Host 'bob 的独立密钥' -AsSecureString)).Password
 $env:AGENT_CALLERS = "alice=$aliceKey,bob=$bobKey"
@@ -90,6 +96,34 @@ Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/age
 - `AGENT_WORKSPACE` 默认是 `./.mini-agent/workspace`。可选的 `skill` 请求字段指定共享的 `skills/<skill>/SKILL.md`。会话文件分目录存放。
 - `AGENT_CONTEXT_TOKENS` 默认 8192。按每百万 Token 设置 `AGENT_INPUT_PRICE` 和 `AGENT_OUTPUT_PRICE`，缺少任一单价时费用返回 `null`。
 - 服务默认只监听本机。`sessionId` 区分大小写，同一标识可继续对话。
+
+## 会话沙箱
+
+### 部署与升级
+
+1. 使用受信任的 Docker OpenSandbox 管理服务。实测版本为 1.3.1，配套 `opensandbox/execd:release-1.3.1` 和 `opensandbox/egress:release-1.3.1`。管理端、工作负载和网络边车分开运行。只有管理服务可控制 Docker。应用、工具和工作负载均不得挂载 Docker 套接字、宿主目录或凭据。管理地址使用 HTTPS，仅本机可用形如 `http://127.0.0.1:18091` 的地址。本机部署使用 bridge，`docker.host_ip`、`docker.publish_host` 和管理监听地址均设为 `127.0.0.1`，使用 direct 入口。限制管理端和数据端口的访问者。
+2. 按[网络隔离说明](https://open-sandbox.ai/guides/network-security)配置 `egress.mode = "dns+nft"`、`egress.disable_ipv6 = true` 和 `docker.no_new_privileges = true`。工作负载禁用特权并移除 NET_ADMIN、NET_RAW 等能力。选择带有 `/usr/local/bin/python`、时区库和 `sleep` 的可信镜像，实测为 `python:3.14-slim-bookworm`。核验镜像来源，限制谁能更改镜像、网络策略和实例元数据。
+3. 用同一网络中由部署方控制的 TCP 服务做出网对照。先从未隔离的测试容器确认能连接，再将目标的非回环 IPv4 与端口填入 `AGENT_SANDBOX_PROBE`。保持目标可用，避免把目标停机或网络丢包当成隔离证据。创建时默认拒绝全部出网。每次连接都比对创建标识、实例、镜像、策略和执行模式，再从 UID/GID 65534 的进程检查有效能力、提权限制、套接字路径及直连结果。部署方还要独立核查实际挂载和端口。
+4. 升级前停止旧调度器，备份数据库和工作区。已有六张表的版本只新增 `agent_session_sandbox`，旧会话在首次领取时建立绑定，原队列、确认文件和检查点沿用。新旧调度器不能同时运行。回滚前先停调度，核实未决写入和仍存活的实例。旧版 HTTP 会在宿主执行工具，要求隔离的环境应保持停服直至恢复新版本。
+
+### 调度与恢复
+
+两个 HTTP 入口共用单实例调度器。排队、查询、幂等重提和领取前取消都不会创建容器。会话标识区分大小写，MySQL 对会话、创建标识和远端实例编号分别保证唯一。应用通过[官方 Java SDK](https://open-sandbox.ai/sdks/kotlin)连接、执行、续期和回收，创建使用一次管理请求以便先持久化实例编号，再等待就绪。另读取实际策略的 `enforcementMode`，仅接受无例外且执行模式为 `dns+nft` 的拒绝策略。
+
+| 环境变量 | 默认值 | 含义 |
+| --- | --- | --- |
+| `AGENT_SANDBOX_IDLE` | 30m | 从队列清空开始计算的保留时间 |
+| `AGENT_SANDBOX_TTL` | 60m | 创建与续期时长，至少 60 秒且整秒值须大于空闲时间加维护周期，并符合管理服务上限 |
+| `AGENT_SANDBOX_INTERVAL` | 5m | 维护周期。运行、等待重试和 UNKNOWN 都占用队首。交接前再续期，回收前锁定队列复核 |
+| `AGENT_SANDBOX_TIMEOUT` | 20s | 连接就绪及各次管理、工具调用的超时，各阶段耗时会累加 |
+| `AGENT_SANDBOX_RETRIES` | 2 | 准备阶段确认未执行时的额外重试次数，范围 0 至 20 |
+| `AGENT_SANDBOX_DELAY` | 1s | 准备重试及待核实绑定的再次查询间隔，实际派发也受扫描周期影响 |
+
+宿主只读加载不超过 16 KiB 的技能，保留模型和 MCP 连接。容器仅运行[固定操作程序](src/main/resources/sandbox/operation.py)。时间采用 JVM 时区并带偏移量。文件限会话目录下的 UTF-8 普通文本，最多 64 KiB。容器每次只接收获准内容，使用独立进程和临时目录，结束后清理。宿主比对返回内容，复核路径、归属、绑定和尝试，再同目录原子替换。工作区应由应用独占，避免其他进程替换路径或引入链接。后续模型失败不会撤销已保存的文件。
+
+- 创建响应丢失时，`CREATING` 只按 `mini-agent-ticket` 查询。查不到、结果冲突或停用无法确认时，只暂停该会话，保持原任务可查。遇到长期未决记录，运维应先停止调度并按创建标识核实管理服务记录和实际容器，确认旧请求不可能再创建、旧实例均已停用后才可解除对应预留。不能仅凭查询为空或等待超时删除绑定。
+- 重启后优先重连 `READY` 实例。未正常交接的 `LEASED` 实例和清理失败的 `RETIRING` 实例须确认已停用才能替换。应用停机时服务端可按有效期回收。回收不清除历史、记忆、确认文件或 UNKNOWN。
+- 写入已提交回执但步骤中断时，重启按任务、操作与尝试编号补齐结果。文件替换和数据库提交无法组成一个原子事务，无法确认的写入按[人工核实流程](#核实结果不明的操作)处理。补录只提交核实结果，不重新写文件。
 
 ## 会话归属
 
@@ -169,6 +203,15 @@ $env:AGENT_TEST_DB_URL = 'jdbc:mysql://127.0.0.1:3306/mini_agent_harness_test'
 $env:AGENT_TEST_FAULTS = 'true'
 .\mvnw.cmd verify
 ```
+
+默认 HTTP 联调用沙箱替身。真实隔离验收使用独立的 OpenSandbox 服务和空的专用测试库，按上文配置四项沙箱连接参数，设置 `AGENT_TEST_DB_URL` 和 `AGENT_TEST_FAULTS=true`，再执行以下命令。模型和 MCP 仍由本机模拟。仅标记 `sandbox` 的 HTTP 用例和 `OpenSandboxGatewayIT` 使用真实实例，创建丢包、清理失败等通过故障注入复现。停机测试会等待服务端真实回收。
+
+```powershell
+$env:AGENT_TEST_SANDBOX = 'true'
+.\mvnw.cmd verify
+```
+
+测试期间用 `docker ps --filter label=mini-agent-ticket` 定位本次工作负载。选择性检查 `Mounts`、`HostConfig.Privileged`、`CapDrop`、`SecurityOpt` 和边车端口。核对环境名单、日志、`agent_task_step` 和 `agent_task.checkpoint_json` 不含测试密钥，避免输出原文。测试结束核实本次创建的实例均已停用。
 
 测试地址仅接受库名以 `mini_agent_harness_test` 开头且不带连接参数的专用 MySQL 地址。未提供符合条件的地址时，以下集成测试会跳过。
 

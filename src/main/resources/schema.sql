@@ -60,6 +60,19 @@ CREATE TABLE IF NOT EXISTS agent_session_queue (
     FOREIGN KEY (head_task_id) REFERENCES agent_task(task_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- 只新增绑定表，存量队列首次领取时才建绑定。创建响应丢失时保留 ticket，禁止再次创建。
+CREATE TABLE IF NOT EXISTS agent_session_sandbox (
+    session_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    owner_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    ticket CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,
+    sandbox_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin UNIQUE,
+    state VARCHAR(16) NOT NULL,
+    write_task CHAR(36) CHARACTER SET ascii COLLATE ascii_bin,
+    write_operation VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin,
+    write_attempt INT,
+    FOREIGN KEY (session_id) REFERENCES agent_session_queue(session_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS agent_task_step (
     step_id BIGINT AUTO_INCREMENT PRIMARY KEY,
     task_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,

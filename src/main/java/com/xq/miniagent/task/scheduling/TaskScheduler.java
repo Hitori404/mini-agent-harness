@@ -1,16 +1,19 @@
 package com.xq.miniagent.task.scheduling;
 
 import com.xq.miniagent.agent.AgentRequest;
-import com.xq.miniagent.agent.ResumableAgent;
+import com.xq.miniagent.agent.ReActAgent;
 import com.xq.miniagent.agent.RunState;
 import com.xq.miniagent.common.logging.TraceContext;
 import com.xq.miniagent.model.RejectedModelReply;
 import com.xq.miniagent.model.TemporaryModelFailure;
+import com.xq.miniagent.sandbox.SandboxFault;
+import com.xq.miniagent.sandbox.service.SessionSandboxService;
 import com.xq.miniagent.task.TaskRecord;
 import com.xq.miniagent.task.service.StepJournalService;
 import com.xq.miniagent.task.service.TaskExecutionService;
 import com.xq.miniagent.task.service.TaskRecoveryService;
 import com.xq.miniagent.task.service.TaskRetryService;
+import com.xq.miniagent.tool.ExampleRunResourceProvider;
 import com.xq.miniagent.tool.UnknownToolOutcome;
 import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
@@ -37,8 +40,16 @@ public class TaskScheduler implements SmartInitializingSingleton {
     private final TaskRecoveryService recovery;
     private final TaskRetryService retry;
     private final StepJournalService journal;
-    private final ResumableAgent agent;
+    private final ReActAgent agent;
     private final ObjectMapper mapper;
+    private final SessionSandboxService sandboxes;
+    private final ExampleRunResourceProvider resources;
+
+    /** 按独立周期续期及回收，等待模型、等待重试和 UNKNOWN 均不视为空闲。 */
+    @Scheduled(fixedDelayString = "${agent.sandbox.interval}")
+    public void maintainSandboxes() {
+        sandboxes.maintain();
+    }
 
     /** 在数据库初始化后、Web 和定时任务启动前逐项恢复，已提交的恢复不会被重复处理。 */
     @Override
@@ -96,7 +107,16 @@ public class TaskScheduler implements SmartInitializingSingleton {
             if (!task.sessionId().equals(request.sessionId())) {
                 throw new IllegalArgumentException("请求与获准会话不符。");
             }
-            state = agent.Resume(request, task.taskId(), new TaskCheckpoints(task.taskId(), journal));
+            state = agent.resumeWithResources(request, task.taskId(), new TaskCheckpoints(task.taskId(), journal),
+                    (sessionId, skill) -> resources.openSandbox(sessionId, skill, sandboxes.open(task)));
+        } catch (SandboxFault failure) {
+            if (failure.kind() == SandboxFault.Kind.UNCERTAIN) {
+                execution.defer(task);
+                log.warn("沙箱状态待核实，保留当前队首");
+            } else {
+                execution.fail(task, "UPSTREAM", "沙箱未就绪或隔离校验失败。");
+            }
+            return;
         } catch (UnknownToolOutcome failure) {
             retry.handleLostTool(task, null);
             log.warn("工具结果不明，已按原工具的重试安全性处理");

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.miniagent.sandbox.mapper.SandboxBindingMapper">
+    <update id="transition">
+        UPDATE agent_session_sandbox SET state = #{next}, sandbox_id = #{binding.sandboxId}
+        WHERE ticket = #{binding.ticket} AND state = #{binding.state}
+          AND (state = 'CREATING' OR sandbox_id = #{binding.sandboxId})
+    </update>
+    <delete id="forget">
+        DELETE FROM agent_session_sandbox WHERE ticket = #{ticket}
+    </delete>
+    <update id="recordWrite">
+        UPDATE agent_session_sandbox
+        SET write_task = #{attempt.taskId}, write_operation = #{attempt.operationId}, write_attempt = #{attempt.attempt}
+        WHERE ticket = #{ticket} AND state = 'LEASED'
+    </update>
+
+    <!-- 队首交接和取消都会更新队列时间。必须先取得队列行锁再读取数据库时间。 -->
+    <select id="isIdle" resultType="boolean">
+        SELECT head_task_id IS NULL AND TIMESTAMPDIFF(MICROSECOND, updated_at, CURRENT_TIMESTAMP(6))
+            >= #{idleMillis} * 1000
+        FROM agent_session_queue WHERE session_id = #{sessionId} FOR UPDATE
+    </select>
+    <select id="lockBinding" resultType="com.xq.miniagent.sandbox.entity.SandboxBinding">
+        SELECT session_id, owner_id, ticket, sandbox_id, state, write_task, write_operation, write_attempt
+        FROM agent_session_sandbox WHERE session_id = #{sessionId} FOR UPDATE
+    </select>
+    <select id="listSessions" resultType="string">
+        SELECT b.session_id FROM agent_session_sandbox b
+        JOIN agent_session_queue q ON q.session_id = b.session_id
+        WHERE b.state != 'CREATING'
+          AND (b.state = 'RETIRING' OR q.head_task_id IS NOT NULL
+               OR TIMESTAMPDIFF(MICROSECOND, q.updated_at, CURRENT_TIMESTAMP(6)) >= #{idleMillis} * 1000)
+    </select>
+</mapper>

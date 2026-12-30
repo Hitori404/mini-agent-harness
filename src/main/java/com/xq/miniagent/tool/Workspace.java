@@ -12,6 +12,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.function.Consumer;
 
 /**
  * 管理一次请求的工作区。文件工具只能读写当前会话的文本，技能由各会话共享并只读加载。
@@ -91,13 +92,34 @@ final class Workspace {
      * @return 写入成功的提示
      */
     String writeFile(String path, String content) {
+        return publish(path, content, Runnable::run);
+    }
+
+    /** 派发前检查路径、链接、编码与上限，不创建目录或文件。 */
+    void validateWrite(String path, String content) {
         Path file = sessionFile(path);
+        if (!StandardCharsets.UTF_8.newEncoder().canEncode(content)) {
+            throw new ToolFailure("写入内容不是有效的 UTF-8 文本");
+        }
         if (content.getBytes(StandardCharsets.UTF_8).length > MAX_FILE_SIZE_BYTES) {
             throw new ToolFailure("写入内容超过 64 KiB");
         }
         try {
+            checkPath(file, false);
+        } catch (NoSuchFileException missing) {
+            // 缺失的下级目录在写入已复核的内容时才创建。
+        } catch (IOException failure) {
+            throw new ToolFailure("无法核实会话目录");
+        }
+    }
+
+    /** 临时文件在事务外准备，提交回调只包住最终路径复核和原子替换。 */
+    String publish(String path, String content, Consumer<Runnable> commit) {
+        validateWrite(path, content);
+        Path file = sessionFile(path);
+        try {
             checkPath(file, true);
-            writeAtomically(file, content);
+            writeAtomically(file, content, commit);
             return "已写入 " + path;
         } catch (IOException exception) {
             throw new ToolFailure("写入会话文件失败，请检查目录权限和文件名");
@@ -108,21 +130,35 @@ final class Workspace {
      * 写临时文件失败时目标未变，只有开始原子替换后才可能产生不能确认的外部写入。
      * 清理异常不得覆盖原始结果，且日志不得包含路径或文件正文。
      */
-    private void writeAtomically(Path file, String content) throws IOException {
+    private void writeAtomically(Path file, String content, Consumer<Runnable> commit) throws IOException {
         Path temporary = Files.createTempFile(file.getParent(), ".write-", ".tmp");
         try {
             Files.writeString(temporary, content, StandardCharsets.UTF_8, LinkOption.NOFOLLOW_LINKS);
-            try {
-                Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } catch (IOException exception) {
-                throw new UnknownToolOutcome();
-            }
+            commit.accept(() -> replace(file, temporary, content));
         } finally {
             try {
                 Files.deleteIfExists(temporary);
             } catch (IOException cleanup) {
                 log.warn("临时文件清理失败。");
             }
+        }
+    }
+
+    /** 移动响应丢失时只核对已保存的版本，不能重做移动或把未确认的内容当成功。 */
+    private void replace(Path file, Path temporary, String content) {
+        try {
+            checkPath(file, false);
+            Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException uncertain) {
+            try {
+                if (Files.notExists(temporary, LinkOption.NOFOLLOW_LINKS)
+                        && content.equals(readText(file, MAX_FILE_SIZE_BYTES))) {
+                    return;
+                }
+            } catch (IOException | ToolFailure unreadable) {
+                uncertain.addSuppressed(unreadable);
+            }
+            throw new UnknownToolOutcome();
         }
     }
 

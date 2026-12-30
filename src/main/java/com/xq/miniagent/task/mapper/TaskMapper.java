@@ -76,6 +76,9 @@ public interface TaskMapper extends BaseMapper<TaskEntity> {
     /** 恢复没有在途尝试的中断任务，保留原有执行位置和已启动标记。 */
     int requeue(@Param("taskId") String taskId);
 
+    /** 保留已领取状态，使用数据库时间延迟核实沙箱，返回受影响行数。 */
+    int defer(@Param("taskId") String taskId, @Param("delayMillis") long delayMillis);
+
     /** 将仍在运行且工具结果不明的任务转为待核实，保持队首不变。 */
     int markUnknown(@Param("taskId") String taskId);
 

@@ -54,7 +54,7 @@ public final class ReActAgent implements ResumableAgent {
             request.Validate();
             int lockIndex = Math.floorMod(request.sessionId().hashCode(), sessionLocks.length);
             synchronized (sessionLocks[lockIndex]) {
-                RunState state = resumeValidated(request, traceId, null);
+                RunState state = resumeValidated(request, traceId, null, resourceProvider);
                 sessionStore.Save(request.sessionId(), state.context().memory(), state.Turn(traceId));
                 return state.Result();
             }
@@ -64,12 +64,19 @@ public final class ReActAgent implements ResumableAgent {
     /** {@inheritDoc} 调度器或独立执行器在调用前建立任务的日志上下文。 */
     @Override
     public RunState Resume(AgentRequest request, String taskId, CheckpointStore checkpoints) {
+        return resumeWithResources(request, taskId, checkpoints, resourceProvider);
+    }
+
+    /** 使用调度器为本次已领取任务指定的资源，保留原检查点校验。已完成任务不再打开资源。 */
+    public RunState resumeWithResources(AgentRequest request, String taskId, CheckpointStore checkpoints,
+                                        RunResourceProvider resources) {
         request.Validate();
-        return resumeValidated(request, taskId, checkpoints);
+        return resumeValidated(request, taskId, checkpoints, resources);
     }
 
     /** 确认已保存的请求和标识都匹配，才能使用旧现场或重新打开该会话的工具。 */
-    private RunState resumeValidated(AgentRequest request, String taskId, CheckpointStore checkpoints) {
+    private RunState resumeValidated(AgentRequest request, String taskId, CheckpointStore checkpoints,
+                                     RunResourceProvider provider) {
         RunState state = checkpoints == null ? null : checkpoints.Load();
         if (state != null) {
             if (!state.taskId().equals(taskId) || !state.request().equals(request)) {
@@ -81,7 +88,7 @@ public final class ReActAgent implements ResumableAgent {
         }
         // 恢复时使用现场中的技能和工具身份，避免载入变更后的指令或扩大任务的工具权限。
         String skill = state == null ? request.skill() : null;
-        try (RunResources resources = resourceProvider.Open(request.sessionId(), skill)) {
+        try (RunResources resources = provider.Open(request.sessionId(), skill)) {
             ToolRegistry tools = new ToolRegistry(resources.Tools());
             if (state == null) {
                 state = initialize(request, taskId, resources, tools);
