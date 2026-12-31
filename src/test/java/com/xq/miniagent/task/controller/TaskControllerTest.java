@@ -109,7 +109,7 @@ class TaskControllerTest {
     @DisplayName("同步等待中的参数失败返回 400，重复提交同一终态返回 200")
     void distinguishesInitialAndRepeatedFailure() throws Exception {
         TaskRecord failed = task("FAILED", null, "INVALID");
-        when(tasks.run(any(), isNull(), anyString(), eq("alice")))
+        when(tasks.run(any(), isNull(), anyString(), eq("alice"), isNull()))
                 .thenReturn(new TaskSubmission(failed, true), new TaskSubmission(failed, false));
         mvc.perform(post("/agent/run").header(KEY, "personal").contentType(MediaType.APPLICATION_JSON).content(BODY))
                 .andExpect(status().isBadRequest()).andExpect(jsonPath("$.status").value("FAILED"))
@@ -121,7 +121,7 @@ class TaskControllerTest {
     @Test
     @DisplayName("重试中的任务返回 202 并保留微秒日期格式，不附加结果或错误包装")
     void preservesRetryFields() throws Exception {
-        when(tasks.submit(any(), eq("key"), anyString(), eq("alice")))
+        when(tasks.submit(any(), eq("key"), anyString(), eq("alice"), isNull()))
                 .thenReturn(new TaskSubmission(task("PENDING", null, null), false));
         mvc.perform(post("/agent/tasks").header(KEY, "personal").header("Idempotency-Key", "key")
                         .contentType(MediaType.APPLICATION_JSON).content(BODY))

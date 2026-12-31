@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.miniagent.workbench.mapper.ModelMapper">
+    <sql id="state">SELECT active_id, revision FROM agent_model_state WHERE singleton = 1</sql>
+    <select id="current" resultType="com.xq.miniagent.workbench.mapper.ModelMapper$State">
+        <include refid="state"/>
+    </select>
+    <select id="acceptedEndpoint" resultType="string">
+        SELECT endpoint_hash FROM agent_session_view WHERE session_id = #{sessionId}
+    </select>
+    <select id="lock" resultType="com.xq.miniagent.workbench.mapper.ModelMapper$State">
+        <include refid="state"/>
+        <choose>
+            <when test="exclusive">FOR UPDATE</when>
+            <otherwise>FOR SHARE</otherwise>
+        </choose>
+    </select>
+
+    <!-- 排他锁取得后才建立事务的一致性读视图，涵盖刚完成受理的所有会话及等待重试的 PENDING。 -->
+    <select id="busy" resultType="boolean">
+        SELECT EXISTS(SELECT 1 FROM agent_task WHERE status NOT IN ('SUCCEEDED','CANCELLED','FAILED'))
+    </select>
+
+    <sql id="profile">
+        SELECT profile_id, display_name, endpoint, model_name, context_tokens, encrypted_key FROM agent_model_profile
+    </sql>
+    <select id="find" resultType="com.xq.miniagent.workbench.mapper.ModelMapper$Stored">
+        <include refid="profile"/> WHERE profile_id = #{id}
+    </select>
+    <select id="profiles" resultType="com.xq.miniagent.workbench.mapper.ModelMapper$Stored">
+        <include refid="profile"/> ORDER BY display_name, profile_id
+    </select>
+    <insert id="save">
+        INSERT INTO agent_model_profile(profile_id, display_name, endpoint, model_name, context_tokens, encrypted_key)
+        VALUES (#{id}, #{name}, #{url}, #{model}, #{contextTokens}, #{encryptedKey})
+        ON DUPLICATE KEY UPDATE display_name = #{name}, endpoint = #{url}, model_name = #{model},
+            context_tokens = #{contextTokens}, encrypted_key = #{encryptedKey}
+    </insert>
+    <update id="activate">
+        UPDATE agent_model_state SET active_id = #{id}, revision = revision + 1 WHERE singleton = 1
+    </update>
+</mapper>

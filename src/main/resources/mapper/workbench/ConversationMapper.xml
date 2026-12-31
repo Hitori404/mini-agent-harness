@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.miniagent.workbench.mapper.ConversationMapper">
+    <!-- 与任务查询采用相同的归属和审批策略校验。首条可见消息生成默认标题，禁止返回内部请求。 -->
+    <sql id="visible">
+        FROM agent_session_owner o
+        JOIN agent_task t ON t.session_id = o.session_id
+        LEFT JOIN agent_task_policy p ON p.task_id = t.task_id
+        LEFT JOIN agent_session_view v ON v.session_id = t.session_id
+        WHERE o.owner_id = #{caller} AND (p.approval_enabled IS NOT TRUE OR p.submitted_by = o.owner_id)
+    </sql>
+
+    <select id="sessions" resultType="com.xq.miniagent.workbench.vo.WorkspaceVO$Session">
+        SELECT t.session_id, COALESCE(v.title, MAX(CASE WHEN t.sequence_no = 1 THEN
+                   LEFT(TRIM(t.request_json->>'$.message'), 48) END), t.session_id) AS title,
+               COALESCE(v.pinned, FALSE) AS pinned, COALESCE(v.archived, FALSE) AS archived,
+               MAX(t.updated_at) AS active_at,
+               SUM(t.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')) AS pending,
+               MAX(CASE WHEN t.status IN ('WAITING_APPROVAL','UNKNOWN') THEN t.status END) AS attention
+        <include refid="visible"/>
+        GROUP BY t.session_id, v.title, v.pinned, v.archived
+        ORDER BY pinned DESC, active_at DESC, t.session_id
+    </select>
+
+    <!-- 标题命中与正文命中分开，不能让首条问题覆盖重命名后的会话标题。 -->
+    <select id="search" resultType="com.xq.miniagent.workbench.vo.WorkspaceVO$Hit">
+        WITH searchable AS (
+            SELECT t.session_id, t.task_id, t.updated_at, t.sequence_no,
+                   COALESCE(v.title, LEFT(TRIM(t.request_json->>'$.message'), 48)) AS title,
+                   t.request_json->>'$.message' AS question, t.result_json->>'$.reply' AS answer
+            <include refid="visible"/>
+        ), hits AS (
+            SELECT session_id, NULL AS task_id, title AS content, updated_at FROM searchable WHERE sequence_no = 1
+            UNION ALL
+            SELECT session_id, task_id, question, updated_at FROM searchable
+            UNION ALL
+            SELECT session_id, task_id, answer, updated_at FROM searchable
+        )
+        SELECT session_id, task_id,
+               SUBSTRING(content, GREATEST(1, LOCATE(LOWER(#{query}), LOWER(content)) - 20), 300) AS excerpt
+        FROM hits WHERE LOCATE(LOWER(#{query}), LOWER(content)) > 0
+        ORDER BY updated_at DESC, task_id LIMIT 100
+    </select>
+
+    <select id="detail" resultType="com.xq.miniagent.workbench.mapper.ConversationMapper$Detail">
+        SELECT COALESCE(s.summary, ''), COALESCE(s.long_memory, ''), COALESCE(v.archived, FALSE),
+               v.endpoint_hash, (s.session_id IS NOT NULL OR EXISTS(
+                   SELECT 1 FROM agent_task t WHERE t.session_id = o.session_id))
+        FROM agent_session_owner o
+        LEFT JOIN agent_session s ON s.session_id = o.session_id
+        LEFT JOIN agent_session_view v ON v.session_id = o.session_id
+        WHERE o.session_id = #{id} AND o.owner_id = #{caller}
+    </select>
+
+    <select id="unfinished" resultType="boolean">
+        SELECT EXISTS(SELECT 1 FROM agent_task
+            WHERE session_id = #{id} AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED'))
+    </select>
+
+    <!-- 旧任务可能没有事件。只公开风险位，工具参数和检查点不参与响应。 -->
+    <select id="flags" resultType="com.xq.miniagent.workbench.mapper.ConversationMapper$Flags">
+        SELECT t.task_id, t.started,
+               (EXISTS(SELECT 1 FROM agent_task_step s WHERE s.task_id = t.task_id AND s.step_type = 'TOOL'
+                           AND COALESCE(s.request_json->>'$.name', '') NOT IN ('read_file', 'current_time'))
+                OR EXISTS(SELECT 1 FROM agent_task_approval a WHERE a.task_id = t.task_id))
+        FROM agent_task t WHERE t.task_id IN
+        <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+    </select>
+
+    <insert id="edit">
+        INSERT INTO agent_session_view(session_id, title, pinned, archived)
+        VALUES(#{id}, #{edit.title}, COALESCE(#{edit.pinned}, FALSE), COALESCE(#{edit.archived}, FALSE))
+        ON DUPLICATE KEY UPDATE title = COALESCE(#{edit.title}, title),
+            pinned = COALESCE(#{edit.pinned}, pinned), archived = COALESCE(#{edit.archived}, archived)
+    </insert>
+
+    <insert id="remember">
+        INSERT INTO agent_session_view(session_id, endpoint_hash) VALUES(#{id}, #{hash})
+        ON DUPLICATE KEY UPDATE endpoint_hash = #{hash}
+    </insert>
+</mapper>

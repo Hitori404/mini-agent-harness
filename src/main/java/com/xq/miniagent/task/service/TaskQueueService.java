@@ -12,6 +12,9 @@ public interface TaskQueueService {
      */
     TaskRecord enqueue(AgentRequest request, String key, String traceId, String caller);
 
+    /** 在同一受理事务中校验可选的跨服务续聊确认值，幂等重查无需再次授权。 */
+    TaskRecord enqueue(AgentRequest request, String key, String traceId, String caller, String confirmation);
+
     /** 仅供已取得执行权的内部操作或管理核实按编号查询。任务缺失时抛出业务异常。 */
     TaskRecord getTask(String taskId);
 

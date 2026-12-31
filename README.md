@@ -4,6 +4,9 @@ Java 21 单 Agent 执行框架。根工程打包一个 Spring Boot 应用，提�
 
 ## 构建与直接调用
 
+打包使用 JDK 21、Node.js 24 和 npm。Maven 在 `prepare-package` 按 `frontend/package-lock.json` 安装依赖，
+运行前端测试、TypeScript 检查和 Vite 构建，将静态资源放入应用 JAR。单独运行 Java 测试无需 Node.js。
+
 ```powershell
 .\mvnw.cmd package
 ```
@@ -96,6 +99,49 @@ Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/age
 - `AGENT_WORKSPACE` 默认是 `./.mini-agent/workspace`。可选的 `skill` 请求字段指定共享的 `skills/<skill>/SKILL.md`。会话文件分目录存放。
 - `AGENT_CONTEXT_TOKENS` 默认 8192。按每百万 Token 设置 `AGENT_INPUT_PRICE` 和 `AGENT_OUTPUT_PRICE`，缺少任一单价时费用返回 `null`。
 - 服务默认只监听本机。`sessionId` 区分大小写，同一标识可继续对话。
+
+## 个人 Agent 工作台
+
+启动上面的应用后用桌面浏览器打开 `http://127.0.0.1:8080/`，无需另启前端服务。
+[离线演示页](demo/agent-run-demo.html) 仍可独立打开。工作台直接展示三栏界面，没有登录页、账号注册或登录会话。
+在工具栏「个人密钥」中临时填写个人 API Key。刷新页面、凭据失效或在「设置」清除密钥后需重新填写。
+浏览器只使用同源请求，不在 URL、Cookie 或浏览器持久存储中保存密钥。远程访问应由受信任的 HTTPS 入口提供。
+
+- 新会话在首条消息受理后出现。输入 `/` 或使用「技能」选择本条消息的技能。
+  「记住：周二复习」在任务成功后更新会话记忆。搜索支持标题、提问与回答，最多显示最近 100 个命中。
+- 选择消息查看执行详情。重新打开会话可继续查看待批任务或核实结果。断线按事件编号续接。
+  「同键重提」只找回当前页面中响应丢失的提交。「重新发送」新建任务，有写入或远端调用时需要确认。
+- 审批使用个人凭据。核实结果只在提交时使用独立管理密钥，失败或冲突后重新核对当前尝试。
+  关闭页面不取消任务。已归档的会话保留内容，恢复后才能发送新消息。
+
+### 管理共享模型
+
+可选配置 `AGENT_WORKBENCH_OWNER` 为 `AGENT_CALLERS` 中唯一获准管理模型的调用者编号，
+另用 `AGENT_WORKBENCH_KEY` 提供独立随机生成的 32 字节密钥的 Base64 文本。通过部署密钥管理工具注入并单独备份，
+不得复用个人、管理或模型密钥。缺少任一配置时不提供管理能力。已有动态配置时必须保留原加密密钥，
+否则无法解密，不能用启动密钥替代。启动配置仍来自环境变量，不可直接编辑。
+
+在「设置」新增配置时填写完整 Chat Completions 地址、模型标识、输入容量和独立模型密钥。
+仅使用受信服务，允许 HTTPS 或本机 HTTP，不接受用户信息、查询串或片段。输入容量至少 1024 Token。
+编辑同一地址时密钥留空沿用原值。更换服务地址必须提供该服务独立的凭据。
+选择「切换」立即对所有 HTTP 会话生效，输入、输出单价仍来自启动配置。
+有任何排队、执行、等待重试、等待审批或结果待核实的任务时，模型配置只读。
+
+新接口以 `/agent/workbench` 为前缀，沿用 `X-API-Key`，响应为 `code`、`message`、`data`，
+成功业务码为 0。旧客户端继续使用原任务响应。切换服务后，每个旧会话首次续聊前都需核对目标地址。
+
+| 请求 | 用途 |
+| --- | --- |
+| `GET /agent/workbench` | 个人能力、技能名称和核实开关 |
+| `GET /sessions`、`GET /sessions/{id}?after=0` | 本人会话与消息，每页 50 条，按末条受理序号继续读取 |
+| `POST /sessions/{id}`、`POST /search` | 按需提交 `title`、`pinned`、`archived` 或搜索正文 `{"query":"周二"}` |
+| `GET /models`、`POST /models`、`POST /models/{id}`、`POST /models/{id}/activate` | 查询、新增、编辑、切换共享配置 |
+| `GET /sessions/{id}/destination` | `required` 为真时展示 `url`，用户同意发送近期问答、摘要和长期记忆后，将 `confirmation` 原样填入 `POST /agent/tasks` 或 `POST /agent/run` 请求体的 `modelConfirmation` 字段。过期或缺少确认返回 409，须重新核对 |
+
+升级前停止服务并备份数据库。启动时新增 `agent_model_state`、`agent_model_profile` 和
+`agent_session_view`，不修改既有任务和会话表。旧会话初始目标按升级时的启动地址判断，请保持原服务地址。
+已保存的模型密钥使用 AES-GCM 加密，绑定配置编号和地址。单实例运行，存在未完成任务时不要通过部署参数更换启动模型。
+回滚前应处理未结束任务并核对启动服务的授权范围。旧版本不识别归档和续聊确认。
 
 ## 会话沙箱
 
@@ -205,6 +251,36 @@ Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/age
 | `AgentConfiguration.CreateAgent` | `config.AgentConfiguration.createAgent`，原 Bean 名 `CreateAgent` 仍可用 |
 
 ## 验证
+
+### 工作台与桌面浏览器
+
+使用 Node.js 24。在仓库根目录运行以下命令可单独检查前端。打包时 Maven 也会执行这三步。
+
+```powershell
+npm.cmd --prefix frontend ci
+npm.cmd --prefix frontend test
+npm.cmd --prefix frontend run build
+```
+
+端到端测试使用已打包的 JAR 和 `target/test-classes` 中的沙箱替身。先按下文运行
+`.\mvnw.cmd verify`。每次浏览器测试另建空的本机 MySQL 测试库，库名以
+`mini_agent_harness_test_browser` 开头。提供测试账户的 `AGENT_DB_USERNAME`、`AGENT_DB_PASSWORD`。
+首次运行安装 Chromium，或设置 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` 指向已有的 Chromium 可执行文件。
+
+```powershell
+$env:AGENT_TEST_DB_URL = 'jdbc:mysql://127.0.0.1:3306/mini_agent_harness_test_browser01'
+Push-Location frontend
+npx.cmd playwright install chromium
+Pop-Location
+npm.cmd --prefix frontend run e2e
+```
+
+Playwright 自动启动本地应用、两套模拟模型和模拟 MCP 服务，使用临时工作区和随机测试密钥。
+套件覆盖离线演示、密钥清理、进度续接、审批、核实及跨窗口模型切换。
+控制台输出各场景结果，HTML 报告位于 `frontend/playwright-report/index.html`。
+测试后数据库保留供检查，切勿指向业务库或与 Java 测试共用同一库。
+
+### 后端回归
 
 `.\mvnw.cmd test` 默认运行直接调用、执行器子进程、工具、HTTP 控制器和 Spring 组装等测试。Surefire 在 `test` 阶段同时发现 `*Test` 和 `*IT`，因此 `package` 和 `verify` 也会执行这些检查。报告位于 `target/surefire-reports`。
 

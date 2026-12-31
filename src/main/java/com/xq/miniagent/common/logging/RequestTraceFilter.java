@@ -18,6 +18,14 @@ public class RequestTraceFilter extends OncePerRequestFilter {
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
         try (TraceContext ignored = TraceContext.forTask(null, null)) {
+            if (request.getRequestURI().startsWith(request.getContextPath() + "/agent/")) {
+                response.setHeader("Cache-Control", "no-store");
+            }
+            response.setHeader("X-Content-Type-Options", "nosniff");
+            response.setHeader("Referrer-Policy", "no-referrer");
+            response.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self'; "
+                    + "style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; "
+                    + "base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
             chain.doFilter(request, response);
         }
     }

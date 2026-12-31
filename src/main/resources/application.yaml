@@ -28,6 +28,9 @@ logging:
     level: "%5p [traceId=%X{traceId:-} taskId=%X{taskId:-}]"
 
 agent:
+  workbench:
+    owner: ${AGENT_WORKBENCH_OWNER:}
+    key: ${AGENT_WORKBENCH_KEY:}
   approval:
     enabled: ${AGENT_APPROVAL_ENABLED:false}
     timeout: ${AGENT_APPROVAL_TIMEOUT:30m}

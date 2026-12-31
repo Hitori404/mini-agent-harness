@@ -66,6 +66,16 @@ public final class CallerCredentials {
         return Set.copyOf(callers.keySet());
     }
 
+    /** 只向已认证的工作台说明能否提交核实决定，不返回凭据内容。 */
+    public boolean resolutionEnabled() {
+        return !admin.isBlank();
+    }
+
+    /** 检查部署加密密钥是否复用了个人或管理凭据。 */
+    public boolean isReserved(String key) {
+        return callers.containsValue(key) || admin.equals(key);
+    }
+
     /** 单独验证人工核实的管理凭据。未启用或凭据无效时抛出 SecurityException。 */
     public void requireAdmin(String credential) {
         if (admin.isBlank() || !MessageDigest.isEqual(admin.getBytes(StandardCharsets.UTF_8),

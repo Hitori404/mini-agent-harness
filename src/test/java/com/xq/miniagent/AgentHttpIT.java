@@ -120,6 +120,7 @@ class AgentHttpIT implements HttpHandler {
     private boolean approvals;
     private String approvalTimeout = "30m";
     private String heartbeat;
+    private String adminKey = "manager";
 
     /** 在本机随机端口提供模型服务并启动示例。 */
     @BeforeEach
@@ -150,8 +151,10 @@ class AgentHttpIT implements HttpHandler {
                 "--agent.sandbox.delay=50ms", "--agent.sandbox.idle=" + idle,
                 "--agent.sandbox.interval=" + interval, "--agent.sandbox.ttl=" + ttl,
                 "--agent.scheduling=" + scheduling, "--agent.scan-ms=50",
-                "--server.port=0", "--agent.api-key=old-shared", "--agent.admin-key=manager",
+                "--server.port=0", "--agent.api-key=old-shared", "--agent.admin-key=" + adminKey,
                 "--agent.callers=alice=caller,bob=visitor,third=third\"secret",
+                "--agent.workbench.owner=alice",
+                "--agent.workbench.key=" + java.util.Base64.getEncoder().encodeToString(new byte[32]),
                 "--spring.datasource.url=" + System.getenv("AGENT_TEST_DB_URL"),
                 "--agent.checkpoint-bytes=" + checkpointBytes, "--agent.context-tokens=" + contextTokens,
                 "--agent.workspace=" + workspace, "--agent.model.url=" + base + "/chat",
@@ -353,6 +356,62 @@ class AgentHttpIT implements HttpHandler {
 
     private String requestBody(String id, String message) {
         return mapper.createObjectNode().put("sessionId", id).put("message", message).toString();
+    }
+
+    @Test
+    @DisplayName("工作台只还原本人对话和已提交记忆，搜索命中原任务，归档保留幂等记录")
+    void workbenchHistory() throws Exception {
+        String root = "workbench/sessions";
+        String path = root + "/" + sessionId;
+        String question = "记住：周二复习" + sessionId;
+        String body = requestBody(sessionId, question);
+        JsonNode task = api("run", "caller", "initial", body, 200);
+        api(root, "bad", null, null, 401);
+        JsonNode sessions = api(root, "caller", null, null, 200).path("data");
+        assertTrue(sessions.toString().contains("周二复习"));
+        assertFalse(api(root, "visitor", null, null, 200).toString().contains(sessionId));
+        api(path, "visitor", null, null, 404);
+        api(path, "visitor", null, "{\"pinned\":true}", 404);
+        String search = "workbench/search";
+        String query = "{\"query\":\"" + sessionId + "\"}";
+        assertFalse(api(search, "visitor", null, query, 200).toString().contains(sessionId));
+        assertTrue(api(search, "caller", null, query, 200).toString().contains(task.get("taskId").stringValue()));
+        JsonNode detail = api(path, "caller", null, null, 200).path("data");
+        assertEquals(question, detail.at("/messages/0/message").stringValue());
+        assertEquals("收到", detail.at("/messages/0/task/reply").stringValue());
+        assertTrue(detail.path("longMemory").stringValue().contains("周二复习"));
+        assertFalse(detail.toString().contains("checkpoint"));
+        assertFalse(detail.toString().contains("idempotency"));
+        api(path, "caller", null, "{\"title\":\"学习\",\"pinned\":true,\"archived\":true}", 200);
+        api("tasks", "caller", "later", body, 409);
+        assertEquals(task.get("taskId"), api("tasks", "caller", "initial", body, 200).get("taskId"));
+        api(path, "caller", null, "{\"archived\":false}", 200);
+        assertEquals(detail.get("messages").size(), api(path, "caller", null, null, 200).at("/data/messages").size());
+        assertEquals(1, requests.get());
+    }
+
+    @Test
+    @DisplayName("执行中拒绝归档及所有模型变更，普通身份无管理权限")
+    void workbenchBusy() throws Exception {
+        pauseMessage = "暂停检查";
+        api("tasks", "caller", "pause", requestBody(sessionId, pauseMessage), 202);
+        assertTrue(paused.await(10, TimeUnit.SECONDS));
+        try {
+            api("workbench/sessions/" + sessionId, "caller", null, "{\"archived\":true}", 409);
+            String models = "workbench/models";
+            String config = """
+                    {"name":"备用","url":"https://example.org/chat","model":"chat",
+                     "apiKey":"test-only-credential","contextTokens":4096}
+                    """;
+            api(models, "visitor", null, null, 403);
+            api(models, "visitor", null, config, 403);
+            assertTrue(api(models, "caller", null, null, 200).at("/data/busy").booleanValue());
+            api(models, "caller", null, config, 409);
+            api(models + "/startup", "caller", null, config, 409);
+            api(models + "/startup/activate", "caller", null, "{}", 409);
+        } finally {
+            release.countDown();
+        }
     }
 
     @Test
@@ -2086,6 +2145,23 @@ class AgentHttpIT implements HttpHandler {
         assertEquals(1, requests.get());
         assertEquals(2, listSteps(task).size());
         return task;
+    }
+
+    @Test
+    @DisplayName("未配置核实凭据仍可找回待核实任务并在另一会话执行")
+    void workbenchWithoutResolution() throws Exception {
+        adminKey = "";
+        restart();
+        JsonNode unknown = loseWrite();
+        JsonNode capabilities = api("workbench", "caller", null, null, 200).get("data");
+        assertFalse(capabilities.get("resolutionEnabled").booleanValue());
+        assertTrue(capabilities.get("manageModels").booleanValue());
+        JsonNode current = api("workbench/sessions/" + sessionId, "caller", null, null, 200);
+        assertEquals("UNKNOWN", current.at("/data/messages/0/task/status").stringValue());
+        assertTrue(current.at("/data/messages/0/risky").booleanValue());
+        api(taskPath(unknown) + "/resolve", "caller", null, "{}", 401);
+        api(taskPath(unknown) + "/resolve", "manager", null, "{}", 401);
+        run(sessionId + "B", "另一会话仍可用", null, 200);
     }
 
     @Test

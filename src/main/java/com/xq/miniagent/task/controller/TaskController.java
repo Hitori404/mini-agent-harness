@@ -50,7 +50,8 @@ public class TaskController {
             @RequestHeader(value = IDEMPOTENCY_HEADER, required = false) String key,
             @Valid @RequestBody TaskCreateDTO request, BindingResult validation) {
         String caller = authenticateSubmission(credential, validation);
-        return response(tasks.submit(converter.toRequest(request), key, TraceContext.traceId(), caller));
+        return response(tasks.submit(converter.toRequest(request), key, TraceContext.traceId(), caller,
+                request.modelConfirmation()));
     }
 
     /** 允许省略幂等键。只在本次等待期间出现明确失败时按原协议返回 400 或 502。 */
@@ -60,7 +61,8 @@ public class TaskController {
             @RequestHeader(value = IDEMPOTENCY_HEADER, required = false) String key,
             @Valid @RequestBody TaskCreateDTO request, BindingResult validation) {
         String caller = authenticateSubmission(credential, validation);
-        return response(tasks.run(converter.toRequest(request), key, TraceContext.traceId(), caller));
+        return response(tasks.run(converter.toRequest(request), key, TraceContext.traceId(), caller,
+                request.modelConfirmation()));
     }
 
     /** 返回个人任务的当前进度和已有结果。 */

@@ -13,8 +13,14 @@ public interface TaskService {
     /** 异步受理并立即返回任务，缺少幂等键时拒绝受理。 */
     TaskSubmission submit(AgentRequest request, String key, String traceId, String caller);
 
+    /** 异步受理附带目标确认值的消息，过期时抛出冲突。 */
+    TaskSubmission submit(AgentRequest request, String key, String traceId, String caller, String confirmation);
+
     /** 可省略幂等键。受理提交后等到任务结束、需要核实或等待超时，停止等待不取消任务。 */
     TaskSubmission run(AgentRequest request, String key, String traceId, String caller);
+
+    /** 同步受理附带目标确认值的消息，等待行为不变。 */
+    TaskSubmission run(AgentRequest request, String key, String traceId, String caller, String confirmation);
 
     /** 返回当前调用者的任务，未授权与不存在均抛出相同的业务异常。 */
     TaskRecord getOwned(String taskId, String caller);
