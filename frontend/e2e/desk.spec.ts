@@ -1,7 +1,11 @@
 import { test, expect, type Page, type APIRequestContext } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { answers } from '../src/preview'
 import {
   start,
+  restart,
+  firstFragmentAt,
   stop,
   url,
   personal,
@@ -11,10 +15,14 @@ import {
   original,
   calls,
   remote,
+  discoveries,
+  serviceKeys,
+  connections,
   allKeys,
   ports,
   unblock,
   sessionFile,
+  addSessionLink,
   writeText,
 } from './application'
 
@@ -291,6 +299,9 @@ test('AC7、8、11 · MCP 脱敏、独立核实凭据、三种决定和新尝试
   await connect(page)
   for (const mode of ['CONFIRM', 'RETRY', 'TERMINATE']) {
     const op = '丢失' + mode
+    await button(page, '标准 · 工具').click()
+    await page.getByLabel('启动 MCP').check()
+    await button(page, '完成选择').click()
     await send(page, op)
     const row = page.locator('article').last()
     await expect(row).toContainText('读取测试笔记')
@@ -488,4 +499,1082 @@ test('AC12 · 同时受理和切换只能有一方先成功', async ({ request }
   }
   await expect.poll(async () => (await api(request, models)).busy).toBe(false)
   await api(request, models + '/startup/activate', {}, personal, 200)
+})
+
+test('S01、S06、S07、S11 · 首段先于结束，刷新不重发，主动停止单独保存部分正文', async ({
+  page,
+  request,
+}) => {
+  const profile = await api(
+    request,
+    models,
+    {
+      url: ports[1] + '/chat',
+      name: '增量',
+      model: 'model-b',
+      contextTokens: 8192,
+      apiKey: alternate,
+    },
+    personal,
+    201,
+  )
+  expect(profile.streaming).toBe(true)
+  await api(request, models + '/' + profile.id + '/activate', {})
+  await connect(page)
+  const startCount = calls.length
+  const first = '第一段😊' + '文'.repeat(496)
+  try {
+    const start = Date.now()
+    await send(page, '增量测试一')
+    const id = (await page.locator('article').last().getAttribute('id'))!.slice(5)
+    const firstSafe = async () => {
+      const response = await fetch(url + '/agent/tasks/' + id + '/stream', {
+        headers: { 'X-API-Key': personal },
+        signal: AbortSignal.timeout(15000),
+      })
+      for await (const frame of answers(response.body!, id)) {
+        if (frame.text) {
+          expect(frame.text).toBe(first)
+          return Date.now()
+        }
+      }
+      throw Error('未收到首帧')
+    }
+    const [safe, visible] = await Promise.all([
+      firstSafe(),
+      page
+        .locator('.answer')
+        .waitFor({ state: 'visible' })
+        .then(() => Date.now()),
+    ])
+    await expect(page.locator('.answer')).toHaveText(first)
+    const timings = {
+      modelMs: firstFragmentAt - start,
+      subscribedMs: safe - start,
+      visibleMs: visible - start,
+    }
+    console.info('S01', JSON.stringify(timings))
+    test.info().annotations.push({
+      type: '从发送到首片、独立订阅和浏览器可见的毫秒数',
+      description: JSON.stringify(timings),
+    })
+    const task = await api(request, 'tasks/' + id)
+    expect(task.status).toBe('RUNNING')
+    for (const [key, code] of [
+      [other, 404],
+      [admin, 401],
+      ['invalid', 401],
+    ] as const) {
+      const reply = await request.get(url + '/agent/tasks/' + id + '/stream', {
+        headers: { 'X-API-Key': key },
+        timeout: 2500,
+      })
+      expect(reply.status()).toBe(code)
+    }
+    await connect(page)
+    await page.locator('.switch[title="增量测试一"]').first().click()
+    await expect(page.locator('.answer')).toHaveText(first)
+    expect(calls.length).toBe(startCount + 1)
+    unblock()
+    await expect(page.locator('.answer')).toHaveText(first + '完整尾段')
+    expect((await api(request, 'tasks/' + id)).reply).toBe(first + '完整尾段')
+    await send(page, '增量测试二')
+    const last = page.locator('article').last()
+    await expect(last.locator('.answer')).toHaveText(first)
+    await button(page, '停止生成').click()
+    await expect(last.locator('.badge')).toContainText('已停止')
+    const stopped = (await last.getAttribute('id'))!.slice(5)
+    const again = await api(request, 'tasks/' + stopped + '/stop', {})
+    expect(again.data.partialReply).toBe(first)
+    expect(again.data.reply).toBeUndefined()
+    expect(
+      (await api(request, 'workbench/search', { query: '第一段' })).some(
+        (hit: { taskId: string }) => hit.taskId === stopped,
+      ),
+    ).toBe(true)
+    await button(page, '复制回答').last().click()
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(first)
+  } finally {
+    unblock()
+  }
+  await api(request, models + '/startup/activate', {})
+})
+
+test('A02、A04、A06、A07 · 原件发送前隔离，版本下载鉴权，普通追问不重传', async ({ page, request }) => {
+  const profile = await api(
+    request,
+    models,
+    {
+      url: ports[1] + '/chat',
+      name: '文件模型',
+      model: 'model-b',
+      contextTokens: 16384,
+      apiKey: alternate,
+      files: true,
+      images: true,
+    },
+    personal,
+    201,
+  )
+  await api(request, models + '/' + profile.id + '/activate', {})
+  await connect(page)
+  const start = calls.length
+  const data = Array.from({ length: 6 }, (_, i) => ({
+    name: '同名.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from('月份,销量\n五月,' + i),
+  }))
+  await page.getByLabel('上传原件').setInputFiles(data)
+  await expect(page.locator('.attachments')).toContainText('model-b')
+  await expect(page.locator('.attachments .attachment')).toHaveCount(5)
+  await expect(page.locator('.attachments')).not.toContainText('取消')
+  expect(calls).toHaveLength(start)
+  await send(page, '文件测试')
+  await expect(page.locator('article .answer')).toContainText('处理完毕')
+  const parts = JSON.parse(calls.at(-1)!.body).messages.at(-1).content
+  const received = parts
+    .filter((part: { type: string }) => part.type === 'file')
+    .map((part: { file: { file_data: string } }) => part.file.file_data.split(',')[1])
+  expect(received.sort()).toEqual(
+    data
+      .slice(0, 5)
+      .map((file) => file.buffer.toString('base64'))
+      .sort(),
+  )
+  const task = await api(
+    request,
+    'tasks/' + (await page.locator('article').last().getAttribute('id'))!.slice(5),
+  )
+  const path = 'workbench/attachments/' + task.sessionId + '/versions'
+  const files = await api(request, path)
+  expect(files).toHaveLength(5)
+  for (const file of files) {
+    const link = url + '/agent/' + path + '/' + file.id
+    const ok = await request.get(link, { headers: { 'X-API-Key': personal } })
+    expect(received).toContain((await ok.body()).toString('base64'))
+    expect((await request.get(link, { headers: { 'X-API-Key': other } })).status()).toBe(404)
+  }
+  const suffix = files[0].id.slice(0, 6)
+  const save = async (area: string) => {
+    const download = page.waitForEvent('download')
+    await page
+      .locator(area + ' .attachment')
+      .filter({ hasText: suffix })
+      .click()
+    const result = await download
+    expect(result.suggestedFilename()).toBe('同名.csv')
+    return readFile(await result.path())
+  }
+  const card = await save('article')
+  await button(page, '文件').click()
+  const panel = await save('.inspector-body')
+  expect(card.equals(panel)).toBe(true)
+  expect(received).toContain(card.toString('base64'))
+  await send(page, '普通追问')
+  await expect(page.locator('article').last().locator('.answer')).toContainText('处理完毕')
+  expect(calls.at(-1)!.body).not.toContain('base64,')
+  await api(request, models + '/startup/activate', {})
+})
+
+test('M01、M02、M04 · 管理鉴权、目录测试与撤权', async ({ request }) => {
+  const path = 'workbench/connectors'
+  const config = {
+    name: '独立测试',
+    endpoint: ports[0] + '/mcp',
+    kind: 'MCP',
+    timeoutMs: 3000,
+    apiKey: randomUUID(),
+    enabled: true,
+    allowed: ['note.read'],
+  }
+  const count = remote.length
+  await api(request, path, config, other, 403)
+  const item = await api(request, path, config, personal, 201)
+  expect(await api(request, path + '/' + item.revision + '/test', {})).toEqual(['note.read'])
+  expect(remote).toHaveLength(count)
+  expect(JSON.stringify(await api(request, path + '?manage=true'))).not.toContain(config.apiKey)
+  expect(JSON.stringify(await api(request, path, undefined, other))).not.toContain('/mcp')
+  await api(
+    request,
+    path + '/' + item.id,
+    { ...config, endpoint: ports[1] + '/mcp', apiKey: '' },
+    personal,
+    400,
+  )
+  await api(request, path + '/' + item.id, { ...config, apiKey: '', enabled: false })
+  expect(JSON.stringify(await api(request, path))).not.toContain(item.revision)
+  await api(
+    request,
+    'tasks',
+    { sessionId: randomUUID(), message: '拒绝旧版本', options: { services: [item.revision] } },
+    personal,
+    400,
+    randomUUID(),
+  )
+})
+
+test('R01–R03 · 跨会话个人记忆按消息召回，手动计划不派发', async ({ request }) => {
+  const path = 'workbench/memory'
+  const item = { keyword: '偏好', content: '合成偏好橘子', enabled: true }
+  const id = await api(request, path, item, personal, 201)
+  await api(request, path + '/' + id, item, other, 404)
+  const ask = async (memory: boolean, expected: boolean, user = personal) => {
+    const key = randomUUID()
+    const body = { sessionId: randomUUID(), message: '偏好测试', options: { memory } }
+    const task = await api(request, 'tasks', body, user, 202, key)
+    await expect
+      .poll(async () => (await api(request, 'tasks/' + task.taskId, undefined, user)).status)
+      .toBe('SUCCEEDED')
+    expect(calls.at(-1)?.body.includes(item.content)).toBe(expected)
+    expect((await api(request, 'tasks', body, user, 200, key)).taskId).toBe(task.taskId)
+    await api(request, 'tasks', { ...body, options: { memory, budget: 'QUICK' } }, user, 409, key)
+    return task.taskId
+  }
+  const task = await ask(true, true)
+  item.content = '修改后的合成偏好'
+  await api(request, path + '/' + id, item)
+  await ask(true, true)
+  expect(calls.at(-1)?.body).not.toContain('合成偏好橘子')
+  await ask(false, false)
+  await ask(true, false, other)
+  await api(request, path + '/' + id, { ...item, enabled: false })
+  await ask(true, false)
+  await api(request, path + '/' + id + '/remove', {})
+  expect(await api(request, path)).toEqual([])
+  const count = calls.length
+  const plan = 'workbench/plans/' + task
+  const items = [
+    { label: '复查原文', checked: true },
+    { label: '校对', checked: false },
+  ]
+  await api(request, plan, { items })
+  await api(request, plan, { items: [...items].reverse() })
+  expect((await api(request, plan)).items).toEqual([...items].reverse())
+  await api(request, plan, undefined, other, 404)
+  expect(calls).toHaveLength(count)
+})
+
+test('C05 · 真实离线分析审批、成果与停止', async ({ page, request }) => {
+  test.skip(process.env.AGENT_TEST_SANDBOX !== 'true', '需要独立 OpenSandbox 及合成工作簿')
+  test.setTimeout(240000)
+  const input = Buffer.from(process.env.AGENT_TEST_SALES || '', 'base64')
+  expect(input.length).toBeGreaterThan(1000)
+  const profile = await api(
+    request,
+    models,
+    {
+      url: ports[1] + '/chat',
+      name: '离线测试',
+      model: 'model-b',
+      contextTokens: 32768,
+      apiKey: alternate,
+      files: true,
+      tools: true,
+      streaming: true,
+    },
+    personal,
+    201,
+  )
+  await api(request, models + '/' + profile.id + '/activate', {})
+  for (const message of ['权限检查-关闭', '权限检查-伪造输入', '权限检查-越界']) {
+    const task = await api(
+      request,
+      'tasks',
+      { message, sessionId: randomUUID(), options: { python: message !== '权限检查-关闭' } },
+      personal,
+      202,
+      randomUUID(),
+    )
+    const path = 'tasks/' + task.taskId
+    await waitStatus(request, path, 'FAILED')
+    expect(
+      (await api(request, path + '/steps')).steps.map((s: { stepType: string }) => s.stepType),
+    ).toEqual(['MODEL'])
+  }
+  await connect(page)
+  async function submit() {
+    await page
+      .getByLabel('上传原件')
+      .setInputFiles({ name: 'sales.xlsx', mimeType: 'application/octet-stream', buffer: input })
+    await expect(page.locator('.attachments')).not.toContainText('取消')
+    await button(page, '标准 · 工具').click()
+    await page.getByLabel('离线 Python 分析').check()
+    await button(page, '完成选择').click()
+    await send(page, '月报分析')
+    await expect(page.locator('article').last()).toContainText('pd.read_excel', { timeout: 40000 })
+    expect(calls.at(-1)?.body).toContain(input.toString('base64'))
+  }
+  await submit()
+  await button(page, '拒绝并取消').click()
+  await expect(page.locator('article').last().locator('.badge')).toContainText('取消')
+  const firstId = (await page.locator('article').last().getAttribute('id'))!.slice(5)
+  const task = await api(request, 'tasks/' + firstId)
+  const path = 'workbench/attachments/' + task.sessionId + '/versions'
+  expect(await api(request, path)).toHaveLength(1)
+  try {
+    await submit()
+    const secondId = (await page.locator('article').last().getAttribute('id'))!.slice(5)
+    const approval = (await api(request, 'tasks/' + secondId)).approvalId
+    await button(page, '批准本次').click()
+    const row = page.locator('article').last()
+    await expect(row.locator('.answer')).toHaveText('一月 15，二月 17。', { timeout: 85000 })
+    await button(page, '停止生成').click()
+    await expect(row.locator('.badge')).toContainText('已停止')
+    const files: { name: string; id: string; task: string }[] = await api(request, path)
+    expect(files).toHaveLength(5)
+    await api(
+      request,
+      'tasks/' + secondId + '/approvals/' + approval + '/decision',
+      { decision: 'APPROVE' },
+      personal,
+      409,
+    )
+    for (const name of ['月报.csv', '趋势.png', '报告.docx']) {
+      const version = files.find((f) => f.name === name)!
+      const response = await request.get(url + '/agent/' + path + '/' + version.id, {
+        headers: { 'X-API-Key': personal },
+      })
+      const bytes = await response.body()
+      if (name.endsWith('csv')) {
+        expect(bytes.toString()).toContain('一月,15')
+        expect(bytes.toString()).toContain('二月,17')
+      } else expect(bytes.byteLength).toBeGreaterThan(1000)
+    }
+  } finally {
+    unblock()
+  }
+  await send(page, '分析后续')
+  await expect(page.locator('article').last().locator('.answer')).toContainText('处理完毕')
+  expect(calls.at(-1)?.body).not.toContain('一月 15')
+  expect(calls.at(-1)?.body).not.toContain('base64,')
+  const csv = (await api(request, path)).find((item: { name: string }) => item.name === '月报.csv')
+  const revision = (await api(request, 'workbench/attachments/model')).revision
+  const review = await api(
+    request,
+    'tasks',
+    {
+      message: '复查月报',
+      sessionId: task.sessionId,
+      options: { files: [csv.id], python: true, modelRevision: revision },
+    },
+    personal,
+    202,
+    randomUUID(),
+  )
+  await decide(request, 'tasks/' + review.taskId)
+  await expect
+    .poll(async () => (await api(request, 'tasks/' + review.taskId)).status, { timeout: 90000 })
+    .toBe('SUCCEEDED')
+  expect((await api(request, path)).filter((f: { name: string }) => f.name === '复核.txt')).toHaveLength(1)
+  await restart()
+  expect(await api(request, path)).toHaveLength(6)
+  await api(request, models + '/startup/activate', {})
+})
+
+async function dispatch(
+  request: APIRequestContext,
+  message: string,
+  sessionId: string = randomUUID(),
+  services: string[] = [],
+) {
+  const task = await api(
+    request,
+    'tasks',
+    { sessionId, message, options: { services } },
+    personal,
+    202,
+    randomUUID(),
+  )
+  return 'tasks/' + task.taskId
+}
+async function waitStatus(request: APIRequestContext, path: string, expected: string) {
+  await expect.poll(async () => (await api(request, path)).status, { timeout: 30000 }).toBe(expected)
+  return api(request, path)
+}
+async function decide(request: APIRequestContext, path: string, decision = 'APPROVE') {
+  const ready = await waitStatus(request, path, 'WAITING_APPROVAL')
+  return api(request, path + '/approvals/' + ready.approvalId + '/decision', { decision })
+}
+test('S05、S12–14 · 整批拒绝、停止队列及重试、在途工具和核实', async ({ request }) => {
+  const invalid = await dispatch(request, '无效批次')
+  await waitStatus(request, invalid, 'FAILED')
+  expect(
+    (await api(request, invalid + '/steps')).steps.map((step: { stepType: string }) => step.stepType),
+  ).toEqual(['MODEL'])
+  const session = randomUUID()
+  const first = await dispatch(request, '写计划原文', session)
+  const waiting = await waitStatus(request, first, 'WAITING_APPROVAL')
+  const second = await dispatch(request, '队中取消', session)
+  const third = await dispatch(request, '队尾跟进', session)
+  for (const path of [second, first]) {
+    const stop = () => api(request, path + '/stop', {})
+    const states = await Promise.all([stop(), stop(), stop()])
+    expect(states.every((r) => r.data.status === 'CANCELLED')).toBe(true)
+    if (path === second) expect((await api(request, third)).status).toBe('PENDING')
+  }
+  await api(
+    request,
+    first + '/approvals/' + waiting.approvalId + '/decision',
+    { decision: 'APPROVE' },
+    personal,
+    409,
+  )
+  await waitStatus(request, third, 'SUCCEEDED')
+  const retry = await dispatch(request, '反复限流')
+  await expect.poll(async () => (await api(request, retry)).retryCount).toBe(1)
+  await api(request, retry + '/cancel', {}, personal, 409)
+  await api(request, retry + '/stop', {})
+  const connector = (await api(request, 'workbench/connectors')).find(
+    (row: { name: string }) => row.name === '启动 MCP',
+  )
+  const active = await dispatch(request, '工具暂停', randomUUID(), [connector.revision])
+  await decide(request, active)
+  try {
+    await expect.poll(() => remote.includes('工具暂停')).toBe(true)
+    expect((await api(request, active + '/stop', {}, personal, 202)).data.stopRequested).toBe(true)
+  } finally {
+    unblock()
+  }
+  await waitStatus(request, active, 'CANCELLED')
+  const unknown = await dispatch(request, '丢失核实', randomUUID(), [connector.revision])
+  await decide(request, unknown)
+  await waitStatus(request, unknown, 'UNKNOWN')
+  await api(request, unknown + '/stop', {}, personal, 202)
+  const step = (await api(request, unknown + '/steps')).steps.at(-1)
+  const action = { operationId: step.operationId, attemptNo: step.attemptNo, reason: '已核实本次操作' }
+  await api(
+    request,
+    unknown + '/resolve',
+    { ...action, decision: 'RETRY', notExecuted: true, executionStopped: true, safeToRetry: true },
+    admin,
+    409,
+  )
+  const count = calls.length
+  await api(request, unknown + '/resolve', { ...action, decision: 'CONFIRM', result: '补录完成' }, admin)
+  await waitStatus(request, unknown, 'CANCELLED')
+  expect(calls).toHaveLength(count)
+  expect(remote.filter((v) => v === '丢失核实')).toHaveLength(1)
+  expect((await api(request, retry)).status).toBe('CANCELLED')
+})
+
+test('F01–04 · 审批局部编辑，按行查找，其他用户和会话无法取回文件', async ({ request }) => {
+  const session = randomUUID()
+  const first = await dispatch(request, '写计划原文', session)
+  await decide(request, first)
+  await waitStatus(request, first, 'SUCCEEDED')
+  const path = 'workbench/sessions/' + session + '/files'
+  const file = { path: 'plan.md' }
+  const refused = await dispatch(request, '编辑计划', session)
+  await decide(request, refused, 'REJECT')
+  expect(await api(request, path + '/preview', file)).toBe('周一')
+  const edited = await dispatch(request, '编辑计划', session)
+  await decide(request, edited)
+  await waitStatus(request, edited, 'SUCCEEDED')
+  expect((await api(request, path, { query: '周二' }))[0]).toMatchObject({ line: 1, path: 'plan.md' })
+  expect(await api(request, path + '/preview', file)).toBe('周二')
+  await api(request, path + '/preview', file, other, 404)
+  await api(request, path + '/preview', { path: '../plan.md' }, personal, 400)
+  const raw = await request.post(url + '/agent/' + path + '/download', {
+    data: file,
+    headers: { 'X-API-Key': personal },
+  })
+  expect(await raw.text()).toBe('周二')
+  expect(await sessionFile(session)).toBe('周二')
+  await addSessionLink(session)
+  for (const name of ['linked/SKILL.md', 'linked', '/plan.md', '../plan.md']) {
+    await api(request, path + '/preview', { path: name }, personal, 400)
+    await api(request, path + '/download', { path: name }, personal, 400)
+  }
+  await api(request, path, { query: 'test-skill-body' }, personal, 400)
+})
+
+test('S04、W01–03 · 未选零发现，搜索和抓取分别审批，结果不可授予新工具', async ({ request, page }) => {
+  const model = await api(
+    request,
+    models,
+    {
+      url: ports[1] + '/chat',
+      name: '逐片搜索',
+      model: 'model-b',
+      apiKey: alternate,
+      contextTokens: 32768,
+    },
+    personal,
+    201,
+  )
+  await api(request, models + '/' + model.id + '/activate', {})
+  await connect(page)
+  const root = 'workbench/connectors'
+  const row = await api(
+    request,
+    root,
+    {
+      name: '查证',
+      endpoint: ports[0] + '/exa',
+      kind: 'EXA',
+      timeoutMs: 3000,
+      enabled: true,
+      allowed: ['web_search_exa', 'crawling_exa', 'forbidden'],
+    },
+    personal,
+    201,
+  )
+  const before = discoveries.length
+  await waitStatus(request, await dispatch(request, '未选择服务'), 'SUCCEEDED')
+  expect(discoveries).toHaveLength(before)
+  const count = remote.length
+  const path = await dispatch(request, '网页查证', randomUUID(), [row.revision])
+  try {
+    const id = path.slice(6)
+    const response = await fetch(url + '/agent/' + path + '/stream', {
+      headers: { 'X-API-Key': personal },
+      signal: AbortSignal.timeout(12000),
+    })
+    let text = ''
+    for await (const frame of answers(response.body!, id)) {
+      if (frame.text) {
+        text = frame.text
+        break
+      }
+    }
+    expect(text).toBe('我查一下')
+    expect(remote).toHaveLength(count)
+    expect((await api(request, path + '/steps')).steps).toHaveLength(1)
+  } finally {
+    unblock()
+  }
+  const first = await waitStatus(request, path, 'WAITING_APPROVAL')
+  expect(calls.at(-1)?.body).not.toContain('forbidden')
+  expect(remote).toHaveLength(count)
+  await decide(request, path)
+  await expect
+    .poll(async () => {
+      const task = await api(request, path)
+      return task.status === 'WAITING_APPROVAL' && task.approvalId !== first.approvalId
+    })
+    .toBe(true)
+  expect(remote.slice(count)).toEqual(['web_search_exa'])
+  await decide(request, path)
+  await waitStatus(request, path, 'SUCCEEDED')
+  expect(remote.slice(count)).toEqual(['web_search_exa', 'crawling_exa'])
+  expect(calls.at(-1)?.body).toContain('搜索命中，未读取原文')
+  expect(calls.at(-1)?.body).toContain('已读取的网页片段')
+  expect(calls.at(-1)?.body).toContain('第二篇原文')
+  await connect(page)
+  await page.locator('.switch[title="网页查证"]').first().click()
+  await expect(page.locator('article .step-note')).toContainText('我查一下')
+  await expect(page.locator('article .tool-card')).toHaveCount(2)
+  await button(page, '复制回答').last().click()
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('处理完毕 · B')
+  await api(request, models + '/startup/activate', {})
+})
+
+test('S08–10 · 断流清空、敏感前缀不外发、拒绝流式不降级和缺失用量估算', async ({ request, page }) => {
+  const model = await api(
+    request,
+    models,
+    {
+      url: ports[1] + '/chat',
+      name: '流式异常',
+      model: 'model-b',
+      contextTokens: 32768,
+      apiKey: alternate,
+    },
+    personal,
+    201,
+  )
+  await api(request, models + '/' + model.id + '/activate', {})
+  await connect(page)
+  const before = calls.length
+  await send(page, '中途断流')
+  const row = page.locator('article').last()
+  try {
+    await expect(row.locator('.answer')).toHaveText('作废的首段')
+  } finally {
+    unblock()
+  }
+  await expect(row.locator('.answer')).toHaveText('重试后的新文字', { timeout: 20000 })
+  const path = 'tasks/' + (await row.getAttribute('id'))!.slice(5)
+  expect(await waitStatus(request, path, 'SUCCEEDED')).toMatchObject({
+    unconfirmedCost: true,
+    estimated: true,
+    retryCount: 1,
+  })
+  expect((await api(request, path + '/steps')).steps).toHaveLength(2)
+  expect(calls.length - before).toBe(2)
+  await send(page, '保护敏感片段')
+  try {
+    await expect(row.locator('.answer')).toHaveText('公开内容')
+    expect(await row.innerText()).not.toContain(alternate.slice(0, 10))
+    expect(await row.innerText()).not.toContain('禁止显示的思考')
+  } finally {
+    unblock()
+  }
+  const failed = 'tasks/' + (await row.getAttribute('id'))!.slice(5)
+  const record = await waitStatus(request, failed, 'FAILED')
+  expect(record.partialReply).toBeUndefined()
+  expect(JSON.stringify([record, await api(request, failed + '/steps')])).not.toContain(
+    alternate.slice(0, 10),
+  )
+  expect(await api(request, 'workbench/search', { query: '公开内容' })).toEqual([])
+  const start = calls.length
+  expect((await waitStatus(request, await dispatch(request, '拒绝流式'), 'FAILED')).error).toContain('流式')
+  expect(calls).toHaveLength(start + 1)
+  expect(await waitStatus(request, await dispatch(request, '未报用量'), 'SUCCEEDED')).toMatchObject({
+    estimated: true,
+    reply: '整包成功',
+  })
+  await api(request, models + '/startup/activate', {})
+})
+
+test('R05 · 每档达到最后一轮后不下发工具，模型强行调用也不执行', async ({ request }) => {
+  test.setTimeout(180000)
+  const model = await api(
+    request,
+    models,
+    { url: ports[1] + '/chat', name: '轮次', model: 'model-b', contextTokens: 131072, apiKey: alternate },
+    personal,
+    201,
+  )
+  await api(request, models + '/' + model.id + '/activate', {})
+  for (const [budget, rounds] of [
+    ['QUICK', 8],
+    ['STANDARD', 16],
+    ['COMPLEX', 32],
+  ] as const) {
+    const count = calls.length
+    const task = await api(
+      request,
+      'tasks',
+      { message: '轮次上限-' + budget, sessionId: randomUUID(), options: { budget } },
+      personal,
+      202,
+      randomUUID(),
+    )
+    const path = 'tasks/' + task.taskId
+    const result = await waitStatus(request, path, 'FAILED')
+    expect(result.error).toContain('轮次上限')
+    expect(calls.length - count).toBe(rounds)
+    expect(JSON.parse(calls.at(-1)!.body).tools ?? []).toEqual([])
+    expect(
+      (await api(request, path + '/steps')).steps.filter(
+        (s: { stepType: string }) => s.stepType === 'TOOL',
+      ),
+    ).toHaveLength(rounds - 1)
+  }
+  await api(request, models + '/startup/activate', {})
+})
+
+test('A01、A05–08、C02 · 按实测字节限额，容量不足回滚，大原件同键恢复与归档', async ({ request }) => {
+  test.setTimeout(120000)
+  const files = 'workbench/attachments'
+  const headers = {
+    'X-API-Key': personal,
+    'X-File-Name': encodeURIComponent('销售.txt'),
+    'Content-Type': 'application/octet-stream',
+  }
+  const upload = async (size: number, status: number) => {
+    const response = await request.post(url + '/agent/' + files, { headers, data: Buffer.alloc(size, 65) })
+    expect(response.status()).toBe(status)
+    return (await response.json()).data
+  }
+  const selected = await upload(9999999, 201)
+  const second = await upload(10000000, 201)
+  await upload(10000001, 413)
+  const key = randomUUID(),
+    sessionId = randomUUID()
+  const body = {
+    message: '传输合成大文件',
+    sessionId,
+    options: { budget: 'COMPLEX', files: [selected.id, second.id], modelRevision: 0 },
+  }
+  const start = calls.length
+  body.options.modelRevision = (await api(request, files + '/model')).revision
+  await api(request, 'tasks', body, personal, 400, key)
+  const profile = {
+    url: ports[1] + '/chat',
+    name: '容量较小',
+    model: 'model-b',
+    contextTokens: 16384,
+    apiKey: alternate,
+    files: true,
+  }
+  for (const config of [profile, { ...profile, name: '允许大附件', contextTokens: 8000000 }]) {
+    const model = await api(request, models, config, personal, 201)
+    await api(request, models + '/' + model.id + '/activate', {})
+    body.options.modelRevision = (await api(request, files + '/model')).revision
+    if (config === profile) await api(request, 'tasks', body, personal, 400, key)
+  }
+  expect(calls.length).toBe(start)
+  const task = await api(request, 'tasks', body, personal, 202, key)
+  await waitStatus(request, 'tasks/' + task.taskId, 'SUCCEEDED')
+  const again = await api(request, 'tasks', body, personal, 200, key)
+  expect(again.taskId).toBe(task.taskId)
+  expect(calls.length - start).toBe(1)
+  expect(JSON.parse(calls.at(-1)!.body).messages.at(-1).content[2].file.file_data.length).toBeGreaterThan(
+    10000000,
+  )
+  for (const change of [{ files: [second.id] }, { budget: 'QUICK' }, { python: true }]) {
+    await api(request, 'tasks', { ...body, options: { ...body.options, ...change } }, personal, 409, key)
+  }
+  for (const caller of [personal, other]) {
+    await api(request, 'tasks', { ...body, sessionId: randomUUID() }, caller, 404, randomUUID())
+  }
+  const path = 'workbench/sessions/' + sessionId
+  await api(request, path, { archived: true })
+  await api(request, path, { archived: false })
+  const download = await request.get(url + '/agent/' + files + '/' + sessionId + '/versions/' + second.id, {
+    headers,
+  })
+  expect((await download.body()).equals(Buffer.alloc(10000000, 65))).toBe(true)
+  await api(request, models + '/startup/activate', {})
+})
+
+test('S06、C03 · 长答复连接超限，晚订阅收到同一快照，进度中无正文', async ({ request }) => {
+  const model = await api(
+    request,
+    models,
+    {
+      url: ports[1] + '/chat',
+      name: '长答复',
+      model: 'model-b',
+      apiKey: alternate,
+      contextTokens: 1000000,
+    },
+    personal,
+    201,
+  )
+  await api(request, models + '/' + model.id + '/activate', {})
+  const path = await dispatch(request, '超长答复')
+  const read = async () => {
+    const reply = await fetch(url + '/agent/' + path + '/stream', {
+      headers: { 'X-API-Key': personal },
+      signal: AbortSignal.timeout(15000),
+    })
+    for await (const part of answers(reply.body!, path.slice(6))) {
+      if (part.limited) return part.text
+    }
+    throw Error('未收到预览上限事件')
+  }
+  try {
+    const stalled = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        fetch(url + '/agent/' + path + '/stream', {
+          headers: { 'X-API-Key': personal },
+          signal: AbortSignal.timeout(15000),
+        }),
+      ),
+    )
+    const preview = await read()
+    expect(preview).toHaveLength(262144)
+    expect(await read()).toBe(preview)
+    await Promise.all(stalled.map((response) => response.body?.cancel()))
+  } finally {
+    unblock()
+  }
+  const done = await waitStatus(request, path, 'SUCCEEDED')
+  expect(done.reply).toHaveLength(33 * 8192 + 2)
+  const events = await request.get(url + '/agent/' + path + '/events', {
+    headers: { 'X-API-Key': personal },
+  })
+  expect(await events.text()).not.toContain('长长')
+  await api(request, models + '/startup/activate', {})
+})
+
+test('W04、M02–05、R04 · 服务同名和撤权，故障隔离，明确错误、断连和超时不重发', async ({ request }) => {
+  test.setTimeout(120000)
+  const path = 'workbench/connectors'
+  const setup = (i: number) => ({
+    name: '独立工具' + i,
+    endpoint: ports[i] + '/independent',
+    kind: 'MCP',
+    timeoutMs: 800,
+    apiKey: i ? serviceKeys.B : serviceKeys.A,
+    enabled: true,
+    allowed: ['note.read'],
+  })
+  const a = await api(request, path, setup(0), personal, 201)
+  const b = await api(request, path, setup(1), personal, 201)
+  const broken = await api(
+    request,
+    path,
+    { ...setup(0), name: '服务不可用', endpoint: ports[0] + '/broken', apiKey: '' },
+    personal,
+    201,
+  )
+  const session = randomUUID()
+  const active = await dispatch(request, '独立服务-大结果', session, [
+    broken.revision,
+    b.revision,
+    a.revision,
+  ])
+  await waitStatus(request, active, 'WAITING_APPROVAL')
+  const model = JSON.parse(calls.at(-1)!.body)
+  const names = model.tools
+    .map((t: { function: { name: string } }) => t.function.name)
+    .filter((n: string) => n.endsWith('_note_read'))
+  expect(new Set(names).size).toBe(2)
+  expect(calls.at(-1)?.body).toContain('外部服务不可用')
+  await decide(request, active)
+  await waitStatus(request, active, 'SUCCEEDED')
+  expect(remote.at(-1)).toBe('B-大结果')
+  expect(calls.at(-1)?.body).toContain('工具结果.txt')
+  expect(calls.at(-1)!.body.length).toBeLessThan(20000)
+  const artifact = (await api(request, 'workbench/attachments/' + session + '/versions'))[0]
+  expect(artifact.size).toBe(60000)
+  const withdraw = await dispatch(request, '独立服务-已撤销', randomUUID(), [a.revision])
+  const waiting = await waitStatus(request, withdraw, 'WAITING_APPROVAL')
+  await api(request, path + '/' + a.id, { ...setup(0), apiKey: '', enabled: false })
+  await api(
+    request,
+    withdraw + '/approvals/' + waiting.approvalId + '/decision',
+    { decision: 'APPROVE' },
+    personal,
+    409,
+  )
+  await waitStatus(request, withdraw, 'FAILED')
+  expect(remote).not.toContain('A-已撤销')
+  for (const mode of ['拒绝', '限流', '断连', '超时']) {
+    const operation = await dispatch(request, '独立服务-' + mode, randomUUID(), [b.revision])
+    await decide(request, operation)
+    await waitStatus(request, operation, 'UNKNOWN')
+    const attempt = (await api(request, operation + '/steps')).steps.at(-1)
+    await api(
+      request,
+      operation + '/resolve',
+      {
+        operationId: attempt.operationId,
+        attemptNo: attempt.attemptNo,
+        decision: 'TERMINATE',
+        reason: '已核实，结束任务',
+      },
+      admin,
+    )
+    expect(remote.filter((value) => value === 'B-' + mode)).toHaveLength(1)
+  }
+  for (const service of ['A', 'B']) {
+    const items = connections.filter((entry) => entry.service === service)
+    expect(items.every((entry) => entry.authorized)).toBe(true)
+    expect(items.filter((entry) => entry.method === 'DELETE').length).toBeGreaterThan(0)
+    expect(JSON.stringify(await api(request, path + '?manage=true'))).not.toContain(
+      service === 'A' ? serviceKeys.A : serviceKeys.B,
+    )
+  }
+})
+
+test('S02、S03、A03、A05 · 上滚时保留阅读位置，返回底部后继续跟随，拒收保留草稿', async ({
+  page,
+  request,
+}) => {
+  const model = await api(
+    request,
+    models,
+    {
+      url: ports[1] + '/chat',
+      name: '阅读位置',
+      model: 'model-b',
+      apiKey: alternate,
+      contextTokens: 65536,
+      files: true,
+    },
+    personal,
+    201,
+  )
+  await api(request, models + '/' + model.id + '/activate', {})
+  await connect(page)
+  const feed = page.locator('.feed')
+  const answer = feed.locator('.answer')
+  const bottom = () => feed.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)
+  try {
+    await send(page, '长页跟随')
+    await expect(answer).toContainText('首屏😊')
+    await expect(answer.locator('table')).toContainText('周二')
+    await expect(answer.locator('pre code')).toContainText('const x = 1')
+    expect(await answer.locator('script').count()).toBe(0)
+    await expect.poll(bottom).toBeLessThan(10)
+    await feed.evaluate((el) => {
+      el.scrollTop = 0
+    })
+    await expect.poll(bottom).toBeGreaterThan(200)
+    await button(page, '折叠详情栏').click()
+    unblock()
+    await expect(answer).toContainText('中段更新')
+    await expect.poll(() => feed.evaluate((el) => el.scrollTop)).toBeLessThan(10)
+    await feed.evaluate((el) => {
+      el.scrollTop = el.scrollHeight
+    })
+    await expect.poll(bottom).toBeLessThan(10)
+    unblock()
+    await expect(answer).toContainText('跟随更新')
+    await expect.poll(bottom).toBeLessThan(10)
+  } finally {
+    unblock()
+  }
+  await expect(answer).toContainText('文末')
+  const before = calls.length
+  const drag = await page.evaluateHandle(() => {
+    const items = new DataTransfer()
+    items.items.add(new File(['小附件'], '样本.csv', { type: 'text/csv' }))
+    return items
+  })
+  const drop = async () => page.locator('.composer').dispatchEvent('drop', { dataTransfer: drag })
+  await drop()
+  await expect(page.locator('.attachments')).toContainText('样本.csv')
+  await page.locator('.attachments button').first().click()
+  await expect(page.locator('.attachments')).toHaveCount(0)
+  await drop()
+  await expect(page.locator('.attachments')).toContainText('样本.csv')
+  await expect(page.locator('.attachments')).not.toContainText('取消')
+  await send(page, '拒绝附件')
+  await expect(page.locator('article').last()).toContainText('拒收附件')
+  await expect(page.locator('.composer textarea')).toHaveValue('拒绝附件')
+  await expect(page.locator('.attachments')).toContainText('样本.csv')
+  expect(calls.length - before).toBe(1)
+  await drag.dispose()
+  await api(request, models + '/startup/activate', {})
+})
+
+test('S11、S12、R03 · 文件已写后停止，再启动时保持部分正文、待批计划和队列终态', async ({
+  request,
+  page,
+}) => {
+  test.setTimeout(120000)
+  const profile = await api(
+    request,
+    models,
+    {
+      url: ports[1] + '/chat',
+      name: '停止恢复',
+      model: 'model-b',
+      apiKey: alternate,
+      contextTokens: 32768,
+    },
+    personal,
+    201,
+  )
+  await api(request, models + '/' + profile.id + '/activate', {})
+  await connect(page)
+  await send(page, '写计划后停止')
+  await button(page, '批准本次').click()
+  const article = page.locator('article').last()
+  const path = 'tasks/' + (await article.getAttribute('id'))!.slice(5)
+  try {
+    await expect(article.locator('.answer')).toContainText('写入完成，正在说明')
+    await button(page, '停止生成').click()
+    await waitStatus(request, path, 'CANCELLED')
+  } finally {
+    unblock()
+  }
+  const session = (await api(request, path)).sessionId
+  const hold = await dispatch(request, '写计划原文')
+  const waiting = await waitStatus(request, hold, 'WAITING_APPROVAL')
+  const plan = 'workbench/plans/' + waiting.taskId
+  const items = [{ label: '检查写入内容', checked: false }]
+  await api(request, plan, { items })
+  const queued = await dispatch(request, '不应派发', waiting.sessionId)
+  await api(request, queued + '/stop', {})
+  const retry = await dispatch(request, '反复限流')
+  await expect.poll(async () => (await api(request, retry)).retryCount).toBe(1)
+  await api(request, retry + '/stop', {})
+  const stoppedApproval = await dispatch(request, '写计划原文')
+  await waitStatus(request, stoppedApproval, 'WAITING_APPROVAL')
+  await api(request, stoppedApproval + '/stop', {})
+  const service = await api(
+    request,
+    'workbench/connectors',
+    {
+      name: '重启检查',
+      endpoint: ports[1] + '/mcp',
+      kind: 'MCP',
+      enabled: true,
+      apiKey: randomUUID(),
+      timeoutMs: 3000,
+      allowed: ['note.read'],
+    },
+    personal,
+    201,
+  )
+  const before = calls.length
+  await restart()
+  expect(await api(request, 'workbench/connectors/' + service.revision + '/test', {})).toEqual([
+    'note.read',
+  ])
+  for (const id of [path, queued, retry, stoppedApproval]) await waitStatus(request, id, 'CANCELLED')
+  expect((await api(request, path)).partialReply).toBe('写入完成，正在说明')
+  expect(await sessionFile(session)).toBe(writeText)
+  expect((await api(request, plan)).items).toEqual(items)
+  await decide(request, hold, 'REJECT')
+  expect(calls).toHaveLength(before)
+  await waitStatus(request, await dispatch(request, '文件现在如何', session), 'SUCCEEDED')
+  expect(calls.at(-1)?.body).not.toContain('写入完成，正在说明')
+  expect(calls.at(-1)?.body).not.toContain('写计划后停止')
+  await api(request, models + '/startup/activate', {})
+})
+
+test('A06、M03、R04 · 重试原件与工具定义保持一致，排除跨页重名，重新生成可调整附件', async ({
+  request,
+  page,
+}) => {
+  const model = await api(
+    request,
+    models,
+    {
+      url: ports[1] + '/chat',
+      name: '动态工具',
+      model: 'model-b',
+      apiKey: alternate,
+      contextTokens: 8192,
+      files: true,
+    },
+    personal,
+    201,
+  )
+  await api(request, models + '/' + model.id + '/activate', {})
+  const revisions: string[] = []
+  for (const endpoint of ['/large', '/duplicate']) {
+    const row = await api(
+      request,
+      'workbench/connectors',
+      {
+        name: endpoint.slice(1),
+        kind: 'MCP',
+        endpoint: ports[0] + endpoint,
+        enabled: true,
+        allowed: endpoint === '/large' ? Array.from({ length: 48 }, (_, i) => 'large' + i) : ['same'],
+        timeoutMs: 3000,
+      },
+      personal,
+      201,
+    )
+    revisions.push(row.revision)
+  }
+  await waitStatus(request, await dispatch(request, '大量定义', randomUUID(), revisions), 'SUCCEEDED')
+  const large = JSON.parse(calls.at(-1)!.body).tools.map(
+    (tool: { function: { name: string } }) => tool.function.name,
+  )
+  expect(large.filter((n: string) => n.includes('_large')).length).toBeGreaterThan(0)
+  expect(large.length).toBeLessThan(48)
+  expect(large.some((n: string) => n.endsWith('_same'))).toBe(false)
+  expect(discoveries.filter((s) => s === '/duplicate')).toHaveLength(2)
+  await connect(page)
+  const count = calls.length
+  await page
+    .getByLabel('上传原件')
+    .setInputFiles({ name: '样本.txt', mimeType: 'text/plain', buffer: Buffer.from('测试内容') })
+  await expect(page.locator('.attachments')).toContainText('样本.txt')
+  await expect(page.locator('.attachments')).not.toContainText('取消')
+  await send(page, '重试原件')
+  await expect(page.locator('.answer')).toContainText('处理完毕', { timeout: 20000 })
+  expect(calls).toHaveLength(count + 2)
+  expect(calls[count].body).toBe(calls[count + 1].body)
+  expect(calls[count].body).toContain(Buffer.from('测试内容').toString('base64'))
+  page.once('dialog', (dialog) => dialog.accept())
+  await button(page, '重新发送').click()
+  await expect(page.locator('.composer textarea')).toHaveValue('重试原件')
+  await expect(page.locator('.attachments')).toContainText('样本.txt')
+  await page.locator('.attachments button').first().click()
+  await button(page, '发送消息').click()
+  await expect(page.locator('article .answer')).toHaveCount(2)
+  expect(calls.at(-1)?.body).not.toContain('base64,')
+  await api(request, models + '/startup/activate', {})
 })

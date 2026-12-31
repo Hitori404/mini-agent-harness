@@ -14,6 +14,8 @@ import com.xq.miniagent.task.mapper.SessionQueueMapper;
 import com.xq.miniagent.task.mapper.TaskMapper;
 import com.xq.miniagent.task.service.TaskQueueService;
 import com.xq.miniagent.tool.SessionDirectory;
+import com.xq.miniagent.workbench.service.AttachmentService;
+import com.xq.miniagent.workbench.service.ConnectorService;
 import com.xq.miniagent.workbench.service.ModelService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -37,6 +39,8 @@ public class TaskQueueServiceImpl implements TaskQueueService {
     private final TaskEventWriter events;
     private final TaskProgressSettings settings;
     private final ModelService models;
+    private final ConnectorService connectors;
+    private final AttachmentService attachments;
 
     /** {@inheritDoc} 旧入口也从代理开启完整事务。 */
     @Override
@@ -68,10 +72,14 @@ public class TaskQueueServiceImpl implements TaskQueueService {
             }
         }
         models.accept(caller, sessionId, confirmation);
+        if (request.options() != null && !request.options().services().stream().allMatch(connectors::allowed)) {
+            throw new BusinessException(CommonErrorCode.INVALID_ARGUMENT);
+        }
         String taskId = UUID.randomUUID().toString();
         tasks.insert(converter.toPendingTask(taskId, traceId, sessionId, sequence, key,
                 mapper.writeValueAsString(request)));
-        approvals.bind(taskId, caller, settings.approvalEnabled(), settings.approvalTimeout().toNanos() / 1000);
+        attachments.bind(caller, taskId, request);
+        approvals.bind(taskId, caller, settings.approvalEnabled() || request.options() != null, settings.approvalTimeout().toNanos() / 1000);
         queues.append(sessionId, taskId);
         events.task(taskId, TaskEventType.TASK_ACCEPTED);
         return getTask(taskId);

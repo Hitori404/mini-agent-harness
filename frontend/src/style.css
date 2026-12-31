@@ -1028,3 +1028,104 @@ footer {
     animation: none;
   }
 }
+
+.step-note,
+.tool-card {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--soft);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.step-note summary {
+  cursor: pointer;
+}
+.tool-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tool-card small {
+  margin-left: auto;
+}
+
+.scope {
+  min-width: 255px;
+  max-height: 310px;
+  overflow: auto;
+}
+.scope label,
+.connector-settings label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px;
+}
+.scope select,
+.connector-settings select {
+  color: inherit;
+  background: var(--surface);
+  padding: 4px;
+}
+.connector-settings {
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+}
+.connector-settings summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.connector-settings input[type='checkbox'],
+.scope input {
+  width: auto;
+}
+
+.attachments {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 110px;
+  overflow: auto;
+}
+.attachment {
+  display: inline-flex;
+  gap: 5px;
+  padding: 5px 9px;
+  align-items: center;
+  font-size: 12px;
+  background: color-mix(in srgb, currentColor 7%, transparent);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.composer input[hidden] {
+  display: none;
+}
+
+.notebook {
+  padding: 12px 16px;
+}
+.notebook summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.notebook form {
+  padding: 12px 0;
+}
+.notebook textarea,
+.notebook input:not([type='checkbox']) {
+  width: 100%;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  margin: 4px 0;
+}
+.notebook input[type='checkbox'] {
+  width: auto;
+}
+.notebook button {
+  flex-shrink: 0;
+  padding: 5px 8px;
+}

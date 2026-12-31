@@ -1,13 +1,15 @@
 package com.xq.miniagent.task.scheduling;
 
 import com.xq.miniagent.agent.AgentRequest;
-import com.xq.miniagent.workbench.TaskAgent;
 import com.xq.miniagent.agent.RunState;
 import com.xq.miniagent.common.logging.TraceContext;
+import com.xq.miniagent.model.OpenAiChatModel;
 import com.xq.miniagent.model.RejectedModelReply;
 import com.xq.miniagent.model.TemporaryModelFailure;
 import com.xq.miniagent.sandbox.SandboxFault;
 import com.xq.miniagent.sandbox.service.SessionSandboxService;
+import com.xq.miniagent.task.AnswerHub;
+import com.xq.miniagent.task.ExecutionBudget;
 import com.xq.miniagent.task.TaskRecord;
 import com.xq.miniagent.task.service.ApprovalService;
 import com.xq.miniagent.task.service.StepJournalService;
@@ -16,6 +18,7 @@ import com.xq.miniagent.task.service.TaskRecoveryService;
 import com.xq.miniagent.task.service.TaskRetryService;
 import com.xq.miniagent.tool.ExampleRunResourceProvider;
 import com.xq.miniagent.tool.UnknownToolOutcome;
+import com.xq.miniagent.workbench.TaskAgent;
 import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -49,6 +52,7 @@ public class TaskScheduler implements SmartInitializingSingleton {
     private final SessionSandboxService sandboxes;
     private final ExampleRunResourceProvider resources;
     private final ApprovalService approvals;
+    private final AnswerHub previews;
 
     /** 按独立周期续期及回收，等待模型、等待重试和 UNKNOWN 均不视为空闲。 */
     @Scheduled(fixedDelayString = "${agent.sandbox.interval}")
@@ -105,6 +109,7 @@ public class TaskScheduler implements SmartInitializingSingleton {
                 try {
                     execute(task);
                 } finally {
+                    previews.release(task.taskId());
                     activeSessions.remove(task.sessionId());
                 }
             } catch (RuntimeException failure) {
@@ -122,9 +127,9 @@ public class TaskScheduler implements SmartInitializingSingleton {
             if (!task.sessionId().equals(request.sessionId())) {
                 throw new IllegalArgumentException("请求与获准会话不符。");
             }
-            state = agent.resumeWithResources(request, task.taskId(), new TaskCheckpoints(task, journal, approvals),
-                    (sessionId, skill) -> resources.openSandbox(sessionId, skill, sandboxes.open(task)));
-        } catch (TaskCheckpoints.Paused paused) {
+            state = agent.resumeWithResources(request, task.taskId(), new TaskCheckpoints(task, journal, approvals, previews),
+                    (sessionId, skill) -> resources.openSandbox(sessionId, skill, sandboxes.open(task), request.options()));
+        } catch (TaskCheckpoints.Paused | AnswerHub.Stopped paused) {
             // 申请或明确失败已提交，资源由执行循环关闭，后续仅由调度器重新领取。
             return;
         } catch (SandboxFault failure) {
@@ -138,6 +143,12 @@ public class TaskScheduler implements SmartInitializingSingleton {
         } catch (UnknownToolOutcome failure) {
             retry.handleLostTool(task, null);
             log.warn("工具结果不明，已按原工具的重试安全性处理");
+            return;
+        } catch (ExecutionBudget.Exhausted failed) {
+            execution.fail(task, "UPSTREAM", failed.getMessage());
+            return;
+        } catch (OpenAiChatModel.StreamRefused refused) {
+            execution.fail(task, "UPSTREAM", "模型服务拒绝了流式请求，请检查模型配置或关闭流式答复。");
             return;
         } catch (TemporaryModelFailure failure) {
             retry.retry(task, failure.UnconfirmedCost(), null);

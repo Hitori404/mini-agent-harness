@@ -31,6 +31,9 @@ public final class McpSession implements AutoCloseable {
     private static final int MAX_DISCOVERY_PAGES = 100;
 
     private final URL endpoint;
+    private final String credential;
+    private final int timeoutMillis;
+    private final String revision;
     private final ObjectMapper objectMapper;
     private final McpResponseReader responseReader;
     private boolean initialized;
@@ -45,8 +48,16 @@ public final class McpSession implements AutoCloseable {
      * @throws IllegalStateException 配置的服务地址格式或协议无效
      */
     public McpSession(String url, ObjectMapper objectMapper) {
+        this(url, objectMapper, null, READ_TIMEOUT_MILLIS, null);
+    }
+
+    /** 为单个已获准版本创建会话。凭据只用于本服务请求，不进入工具身份或结果。 */
+    public McpSession(String url, ObjectMapper objectMapper, String credential, int timeoutMillis, String revision) {
+        this.credential = credential;
+        this.timeoutMillis = timeoutMillis;
+        this.revision = revision;
         this.objectMapper = objectMapper;
-        this.responseReader = new McpResponseReader(objectMapper, READ_TIMEOUT_MILLIS);
+        this.responseReader = new McpResponseReader(objectMapper, timeoutMillis);
         if (url == null || url.isBlank()) {
             endpoint = null;
             return;
@@ -210,8 +221,11 @@ public final class McpSession implements AutoCloseable {
     private HttpURLConnection openConnection(boolean firstRequest) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) endpoint.openConnection();
         connection.setInstanceFollowRedirects(false);
-        connection.setConnectTimeout(CONNECT_TIMEOUT_MILLIS);
-        connection.setReadTimeout(READ_TIMEOUT_MILLIS);
+        connection.setConnectTimeout(Math.min(timeoutMillis, CONNECT_TIMEOUT_MILLIS));
+        connection.setReadTimeout(timeoutMillis);
+        if (credential != null && !credential.isBlank()) {
+            connection.setRequestProperty("Authorization", "Bearer " + credential);
+        }
         connection.setRequestProperty("Accept", "application/json, text/event-stream");
         if (!firstRequest) {
             connection.setRequestProperty("MCP-Protocol-Version", PROTOCOL_VERSION);
@@ -311,6 +325,9 @@ public final class McpSession implements AutoCloseable {
 
     /** 用完整端点的摘要区分服务，避免在检查点中保留 URL 内可能携带的连接信息。 */
     public String serviceId() {
+        if (revision != null) {
+            return revision;
+        }
         try {
             byte[] address = endpoint.toExternalForm().getBytes(StandardCharsets.UTF_8);
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(address);

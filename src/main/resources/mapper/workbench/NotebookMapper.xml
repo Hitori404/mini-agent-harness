@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.miniagent.workbench.mapper.NotebookMapper">
+    <select id="list" resultType="com.xq.miniagent.workbench.mapper.NotebookMapper$Entry">
+        SELECT id, keyword, content, enabled FROM agent_preference
+        WHERE owner_id = #{caller} ORDER BY updated_at DESC, id
+    </select>
+    <select id="recall" resultType="string">
+        SELECT p.content FROM agent_session_queue q
+        JOIN agent_task t ON t.task_id = q.head_task_id AND t.session_id = q.session_id
+        JOIN agent_session_owner o ON o.session_id = q.session_id
+        JOIN agent_task_policy a ON a.task_id = t.task_id AND a.submitted_by = o.owner_id
+        JOIN agent_preference p ON p.owner_id = o.owner_id AND p.enabled
+        WHERE q.session_id = #{session} AND t.status = 'RUNNING'
+          AND JSON_EXTRACT(t.request_json, '$.options.memory') = TRUE
+          AND (p.keyword = '' OR LOCATE(p.keyword, JSON_UNQUOTE(JSON_EXTRACT(t.request_json, '$.message'))) > 0)
+        ORDER BY CHAR_LENGTH(p.keyword) DESC, p.updated_at DESC, p.id LIMIT 4
+    </select>
+    <insert id="add">
+        INSERT INTO agent_preference(id, owner_id, keyword, content, enabled)
+        VALUES(#{id}, #{caller}, #{item.keyword}, #{item.content}, #{item.enabled})
+    </insert>
+    <update id="edit">
+        UPDATE agent_preference SET keyword = #{item.keyword}, content = #{item.content}, enabled = #{item.enabled}
+        WHERE id = #{id} AND owner_id = #{caller}
+    </update>
+    <delete id="remove">
+        DELETE FROM agent_preference WHERE id = #{id} AND owner_id = #{caller}
+    </delete>
+    <select id="plan" resultType="string">
+        SELECT items FROM agent_task_plan WHERE task_id = #{task}
+    </select>
+    <insert id="savePlan">
+        INSERT INTO agent_task_plan(task_id, items) VALUES(#{task}, #{items}) AS incoming
+        ON DUPLICATE KEY UPDATE items = incoming.items
+    </insert>
+</mapper>

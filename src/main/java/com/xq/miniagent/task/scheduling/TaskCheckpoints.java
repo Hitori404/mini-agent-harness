@@ -4,13 +4,23 @@ import com.xq.miniagent.agent.CheckpointStore;
 import com.xq.miniagent.agent.RunState;
 import com.xq.miniagent.common.exception.BusinessException;
 import com.xq.miniagent.task.TaskRecord;
+import com.xq.miniagent.task.AnswerHub;
+import com.xq.miniagent.model.ChatModel;
+import com.xq.miniagent.model.ModelReply;
 import com.xq.miniagent.task.enums.TaskErrorCode;
 import com.xq.miniagent.task.service.ApprovalService;
 import com.xq.miniagent.task.service.StepJournalService;
 import com.xq.miniagent.tool.ToolRegistry;
 
 /** 将任务编号绑定到执行器的检查点接口，拒绝跨任务写入。 */
-record TaskCheckpoints(TaskRecord task, StepJournalService journal, ApprovalService approvals) implements CheckpointStore {
+record TaskCheckpoints(TaskRecord task, StepJournalService journal, ApprovalService approvals,
+                       AnswerHub previews) implements CheckpointStore {
+
+    /** {@inheritDoc} HTTP 入口采用任务所属的回复通道。 */
+    @Override
+    public ModelReply chat(RunState state, ChatModel model) {
+        return previews.call(state, model);
+    }
 
     /** 仅用于在已提交暂停状态后退出资源作用域，不携带执行现场。 */
     static final class Paused extends RuntimeException {

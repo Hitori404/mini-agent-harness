@@ -9,6 +9,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.FilterInputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
 
@@ -27,7 +28,7 @@ final class McpResponseReader {
      */
     JsonNode readResult(InputStream input, String contentType, McpRequest<?> request) throws IOException {
         int requestId = request.id();
-        JsonNode response = readResponse(input, contentType, requestId);
+        JsonNode response = readResponse(new Limited(input), contentType, requestId);
         // 保持 JSON 节点类型严格相等，字符串 "2" 不能冒充数字 2。
         if (!request.jsonrpc().equals(response.path("jsonrpc").stringValue(null))
                 || !objectMapper.getNodeFactory().numberNode(requestId).equals(response.get("id"))) {
@@ -42,6 +43,35 @@ final class McpResponseReader {
             throw new ToolFailure("MCP " + method + " 请求失败或结果格式错误");
         }
         return response.get("result");
+    }
+
+    /** 限制响应总字节，长行、分页内单个定义及 JSON 大结果同样受限。 */
+    private static final class Limited extends FilterInputStream {
+        private int remaining = 8 * 1024 * 1024;
+
+        private Limited(InputStream input) {
+            super(input);
+        }
+
+        /** {@inheritDoc} */
+        @Override
+        public int read() throws IOException {
+            int value = super.read();
+            if (value != -1 && --remaining < 0) {
+                throw new IOException("MCP 响应过大");
+            }
+            return value;
+        }
+
+        /** {@inheritDoc} */
+        @Override
+        public int read(byte[] data, int offset, int length) throws IOException {
+            int count = super.read(data, offset, Math.min(remaining + 1, length));
+            if (count > 0 && (remaining -= count) < 0) {
+                throw new IOException("MCP 响应过大");
+            }
+            return count;
+        }
     }
 
     private JsonNode readResponse(InputStream input, String contentType, int requestId) throws IOException {

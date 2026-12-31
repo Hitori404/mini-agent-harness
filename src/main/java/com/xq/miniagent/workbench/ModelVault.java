@@ -39,7 +39,7 @@ public final class ModelVault {
                       @Value("${agent.context-tokens}") int tokens, @Value("${agent.model.api-key}") String secret) {
         this.models = models;
         this.initialSecret = secret;
-        this.startup = new Profile(STARTUP, "启动配置", url, model, tokens, !secret.isBlank());
+        this.startup = new Profile(STARTUP, "启动配置", url, model, tokens, !secret.isBlank(), false, true, false, false);
         if (!encoded.isBlank() && credentials.isReserved(encoded)) {
             throw new IllegalArgumentException("工作台加密密钥不能复用个人或管理凭据。");
         }
@@ -92,12 +92,17 @@ public final class ModelVault {
 
     /** 认证失败禁止向模型发请求，不得尝试使用其他配置的密钥。 */
     public String decrypt(Stored profile) {
-        ByteBuffer buffer = ByteBuffer.wrap(Base64.getDecoder().decode(profile.encryptedKey()));
+        return decrypt(profile.id(), profile.url(), profile.encryptedKey());
+    }
+
+    /** 仅允许用加密时的服务编号和完整端点恢复凭据。 */
+    public String decrypt(String id, String url, String encrypted) {
+        ByteBuffer buffer = ByteBuffer.wrap(Base64.getDecoder().decode(encrypted));
         byte[] nonce = new byte[NONCE_BYTES];
         buffer.get(nonce);
         byte[] bytes = new byte[buffer.remaining()];
         buffer.get(bytes);
-        return new String(transform(Cipher.DECRYPT_MODE, profile.id(), profile.url(), nonce, bytes),
+        return new String(transform(Cipher.DECRYPT_MODE, id, url, nonce, bytes),
                 StandardCharsets.UTF_8);
     }
 

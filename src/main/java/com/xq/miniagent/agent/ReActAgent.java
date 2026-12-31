@@ -113,6 +113,7 @@ public final class ReActAgent implements ResumableAgent {
     private RunState execute(RunState state, ToolRegistry tools, CheckpointStore checkpoints) {
         while (state.phase() != RunState.Phase.FINISH) {
             ConversationContext conversation = new ConversationContext(state.context());
+            state = state.narrow(tools, chatModel);
             RunState started = beginStep(state, tools, conversation);
             if (checkpoints != null && started.phase() == RunState.Phase.EXECUTE_TOOL) {
                 checkpoints.beginTool(started, tools);
@@ -121,7 +122,7 @@ public final class ReActAgent implements ResumableAgent {
             }
             log.debug("执行外部调用 round={} step={} phase={} attempt={}",
                     started.round(), started.step(), started.phase(), started.attempt());
-            state = executeStep(started, tools, conversation);
+            state = executeStep(started, tools, conversation, checkpoints);
             if (checkpoints != null) {
                 checkpoints.Save(state);
             }
@@ -132,8 +133,8 @@ public final class ReActAgent implements ResumableAgent {
     /** 模型重试复用原输入，工具重试先核实原身份和幂等条件，核实通过后才增加尝试编号。 */
     private RunState beginStep(RunState state, ToolRegistry tools, ConversationContext conversation) {
         if (state.phase() == RunState.Phase.EXECUTE_TOOL) {
-            if (state.round() == RunState.MAX_MODEL_ROUNDS) {
-                throw new IllegalStateException("已达到 " + RunState.MAX_MODEL_ROUNDS + " 轮模型调用上限，模型仍要求使用工具。");
+            if (state.round() == state.roundLimit()) {
+                throw new IllegalStateException("已达到 " + state.roundLimit() + " 轮模型调用上限，模型仍要求使用工具。");
             }
             if (state.started()) {
                 tools.CheckRetry(state.Call(), state.CurrentIdentity());
@@ -146,9 +147,11 @@ public final class ReActAgent implements ResumableAgent {
         return state.begin(conversation.Snapshot(), messages);
     }
 
-    private RunState executeStep(RunState state, ToolRegistry tools, ConversationContext conversation) {
+    private RunState executeStep(RunState state, ToolRegistry tools, ConversationContext conversation,
+                                 CheckpointStore checkpoints) {
         if (state.phase() == RunState.Phase.CALL_MODEL) {
-            ModelReply reply = chatModel.Chat(state.input(), state.AvailableTools());
+            ModelReply reply = checkpoints == null ? chatModel.Chat(state.input(), state.AvailableTools())
+                    : checkpoints.chat(state, chatModel);
             return state.afterModel(reply, conversation);
         }
         ToolCall call = state.Call();

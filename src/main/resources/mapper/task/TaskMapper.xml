@@ -21,6 +21,8 @@
             <arg column="approval_enabled" javaType="_boolean"/>
             <arg column="approval_id" javaType="string"/>
             <arg column="deadline" javaType="java.time.LocalDateTime"/>
+            <arg column="stop_requested" javaType="java.lang.Boolean"/>
+            <arg column="partial_reply" javaType="string"/>
         </constructor>
     </resultMap>
 
@@ -28,8 +30,10 @@
         SELECT agent_task.task_id, submission_trace_id, session_id, sequence_no, status, phase,
                request_json, result_json, error_message, failure_kind,
                unconfirmed_cost, retry_count, next_retry_at, p.submitted_by,
-               COALESCE(p.approval_enabled, FALSE) AS approval_enabled, a.approval_id, a.deadline
+               COALESCE(p.approval_enabled, FALSE) AS approval_enabled, a.approval_id, a.deadline,
+               IF(st.task_id IS NULL, NULL, TRUE) AS stop_requested, st.partial_reply
         FROM agent_task
+        LEFT JOIN agent_task_stop st ON st.task_id = agent_task.task_id
         LEFT JOIN agent_task_policy p ON p.task_id = agent_task.task_id
         LEFT JOIN agent_task_approval a ON a.waiting_task = agent_task.task_id
     </sql>
@@ -142,6 +146,21 @@
         WHERE task_id = #{taskId} AND status = 'RUNNING'
     </update>
 
+    <select id="hasStop" resultType="boolean">
+        SELECT EXISTS(SELECT 1 FROM agent_task_stop WHERE task_id = #{taskId} FOR UPDATE)
+    </select>
+    <insert id="requestStop">
+        INSERT INTO agent_task_stop(task_id, partial_reply) VALUES(#{taskId}, #{partial,jdbcType=LONGVARCHAR})
+    </insert>
+    <select id="runningTool" resultType="boolean">
+        SELECT EXISTS(SELECT 1 FROM agent_task_step WHERE task_id = #{taskId}
+            AND step_type = 'TOOL' AND status = 'RUNNING' FOR UPDATE)
+    </select>
+    <update id="finishStop">
+        UPDATE agent_task SET status = 'CANCELLED', error_message = NULL, failure_kind = NULL
+        WHERE task_id = #{taskId} AND status NOT IN ('SUCCEEDED','CANCELLED','FAILED')
+          AND EXISTS(SELECT 1 FROM agent_task_stop WHERE task_id = #{taskId})
+    </update>
     <update id="cancel">
         UPDATE agent_task
         SET status = 'CANCELLED'

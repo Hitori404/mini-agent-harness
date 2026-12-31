@@ -98,6 +98,13 @@ final class OpenSandboxChannel implements SandboxGateway.Channel {
         }
     }
 
+    Sandbox analysisInstance() {
+        if (failed) {
+            throw new SandboxFault(SandboxFault.Kind.REJECTED);
+        }
+        return sandbox;
+    }
+
     private void checkClean() {
         if (failed || host.isBlank() || !host.equals(execute("clean", Map.of()))) {
             throw new SandboxFault(SandboxFault.Kind.REJECTED);

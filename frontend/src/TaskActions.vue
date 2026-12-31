@@ -62,13 +62,15 @@ async function showHistory() {
     error.value = explain(e)
   }
 }
-async function act(action: 'APPROVE' | 'REJECT' | 'cancel' | 'resolve') {
+async function act(action: 'APPROVE' | 'REJECT' | 'cancel' | 'stop' | 'resolve') {
   if (busy.value) return
   busy.value = true
   error.value = ''
   history.value = undefined
   try {
-    if (action === 'cancel') {
+    if (action === 'stop') {
+      await props.api.request(path + '/stop', {})
+    } else if (action === 'cancel') {
       await props.api.request(path + '/cancel', {})
     } else if (action === 'resolve') {
       const attempt = step.value
@@ -131,7 +133,7 @@ async function resolve() {
 }
 async function copy() {
   try {
-    await navigator.clipboard.writeText(task.value.reply || '')
+    await navigator.clipboard.writeText(task.value.reply || task.value.partialReply || '')
     copied.value = true
     setTimeout(() => (copied.value = false), 1400)
   } catch {
@@ -187,7 +189,7 @@ async function copy() {
       <pre>任务 {{task.taskId}}<br/>操作 {{step.operationId}} · 尝试 {{step.attemptNo}}</pre>
       <select v-model="decision" aria-label="核实决定">
         <option value="CONFIRM">补录结果</option>
-        <option value="RETRY">允许安全重试</option>
+        <option v-if="!task.stopRequested" value="RETRY">允许安全重试</option>
         <option value="TERMINATE">终止任务</option>
       </select>
       <textarea v-if="decision === 'CONFIRM'" v-model="result" placeholder="已核实的结果" />
@@ -205,7 +207,10 @@ async function copy() {
     </template>
   </div>
   <div class="actions">
-    <button v-if="task.reply" @click="copy">
+    <button v-if="!terminal(task.status) && !task.stopRequested" :disabled="busy" @click="act('stop')">
+      <CircleStop />停止生成
+    </button>
+    <button v-if="task.reply || task.partialReply" @click="copy">
       <component :is="copied ? Check : Copy" />{{ copied ? '已复制' : '复制回答' }}
     </button>
     <button v-if="terminal(task.status) && !archived" @click="emit('repeat')"><RotateCcw />重新发送</button>

@@ -5,17 +5,27 @@ import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /** 复用一个 HTTP 客户端调用 Chat Completions，负责鉴权、超时和可重试故障分类。 */
 @Component
@@ -26,6 +36,7 @@ public class OpenAiChatModel implements ChatModel, AutoCloseable {
     private static final int TOO_MANY_REQUESTS = 429;
     private static final Set<Integer> RETRYABLE_STATUSES = Set.of(408, TOO_MANY_REQUESTS, 500, 502, 503, 504);
     private final ChatCompletionsCodec codec;
+    private final ObjectMapper mapper;
     private final String modelUrl;
     private final String modelName;
     private final String apiKey;
@@ -53,6 +64,7 @@ public class OpenAiChatModel implements ChatModel, AutoCloseable {
                            @Value("${agent.model.url}") String modelUrl,
                            @Value("${agent.model.name}") String modelName,
                            @Value("${agent.model.api-key}") String apiKey) {
+        this.mapper = objectMapper;
         this.codec = new ChatCompletionsCodec(objectMapper);
         this.modelUrl = modelUrl;
         this.modelName = modelName;
@@ -79,6 +91,105 @@ public class OpenAiChatModel implements ChatModel, AutoCloseable {
         return codec.decode(requestJson, responseJson);
     }
 
+    /**
+     * 以一次请求读取增量或同次请求的普通 JSON。回调只接受正文，外层负责敏感前缀过滤。
+     * @throws RejectedModelReply 协议或工具参数无效
+     * @throws TemporaryModelFailure 超时或断流，可能已计费
+     */
+    public ModelReply stream(List<ChatMessage> messages, List<ToolDefinition> tools, Consumer<String> visible) {
+        return complete(messages, tools, List.of(), visible);
+    }
+
+    /** 将本次授权的原件仅写入当前用户消息。回调为空时保持整包协议。 */
+    public ModelReply complete(List<ChatMessage> messages, List<ToolDefinition> tools, List<ModelFile> files,
+                               Consumer<String> visible) {
+        ObjectNode payload = (ObjectNode) mapper.readTree(codec.encode(modelName, messages, tools));
+        if (!files.isEmpty()) {
+            addFiles((ArrayNode) payload.get("messages"), files);
+        }
+        if (visible == null) {
+            String encoded = mapper.writeValueAsString(payload);
+            return codec.decode(encoded, send(encoded, !files.isEmpty()));
+        }
+        payload.put("stream", true).putObject("stream_options").put("include_usage", true);
+        String json = mapper.writeValueAsString(payload);
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(modelUrl)).timeout(REQUEST_TIMEOUT)
+                .header("Content-Type", "application/json").header("Accept", "text/event-stream, application/json");
+        if (apiKey != null) {
+            builder.header("Authorization", "Bearer " + apiKey);
+        }
+        HttpRequest request = builder.POST(HttpRequest.BodyPublishers.ofString(json)).build();
+        // ofInputStream 收到响应头就返回。对后续读取也实施总超时，关闭响应体以释放连接。
+        try (ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual().factory())) {
+            Thread owner = Thread.currentThread();
+            ScheduledFuture<?> timeout = timer.schedule(owner::interrupt, REQUEST_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            try {
+                HttpResponse<InputStream> response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
+                return receive(response, json, visible, !files.isEmpty());
+            } finally {
+                if (!timeout.cancel(false)) {
+                    Thread.interrupted();
+                }
+            }
+        } catch (InterruptedException | IOException failure) {
+            throw new TemporaryModelFailure("模型连接中断。", true, failure);
+        }
+    }
+
+    private void addFiles(ArrayNode messages, List<ModelFile> files) {
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            ObjectNode message = (ObjectNode) messages.get(i);
+            if (!"user".equals(message.path("role").stringValue())) {
+                continue;
+            }
+            String text = message.path("content").stringValue();
+            ArrayNode content = message.putArray("content");
+            content.addObject().put("type", "text").put("text", text);
+            for (ModelFile file : files) {
+                String data = "data:" + file.type() + ";base64," + Base64.getEncoder().encodeToString(file.data());
+                content.addObject().put("type", "text").put("text", "原件版本 " + file.id() + " · " + file.name());
+                if (file.type().startsWith("image/")) {
+                    content.addObject().put("type", "image_url").putObject("image_url").put("url", data);
+                } else {
+                    content.addObject().put("type", "file").putObject("file").put("filename", file.name())
+                            .put("file_data", data);
+                }
+            }
+            return;
+        }
+        throw new IllegalStateException("未找到可附加原件的用户消息。");
+    }
+
+    private ModelReply receive(HttpResponse<InputStream> response, String json, Consumer<String> visible, boolean attached)
+            throws IOException {
+        try (InputStream input = response.body()) {
+            int status = response.statusCode();
+            if (RETRYABLE_STATUSES.contains(status)) {
+                throw new TemporaryModelFailure("模型服务暂时不可用，HTTP " + status, status != TOO_MANY_REQUESTS);
+            }
+            if (status < 200 || status >= 300) {
+                if (attached) {
+                    throw new RejectedModelReply("模型服务拒收附件。", 0L, 0L);
+                }
+                throw new StreamRefused();
+            }
+            String type = response.headers().firstValue("Content-Type").orElse("");
+            if (type.regionMatches(true, 0, "text/event-stream", 0, "text/event-stream".length())) {
+                return codec.decode(json, new StreamingReply(mapper, visible).read(input));
+            }
+            int limit = 8 * 1024 * 1024;
+            byte[] bytes = input.readNBytes(limit + 1);
+            if (bytes.length > limit) {
+                throw new RejectedModelReply("模型响应过大。", null, null);
+            }
+            return codec.decode(json, StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString());
+        }
+    }
+
+    /** 显式拒绝时不切换模式重新发送，交给调用方提示检查模型配置。 */
+    public static final class StreamRefused extends IllegalStateException {
+    }
+
     /** 根据编码后的消息和工具定义估算输入 Token 数，不发起网络请求。 */
     @Override
     public long EstimateInput(List<ChatMessage> messages, List<ToolDefinition> definitions) {
@@ -94,6 +205,10 @@ public class OpenAiChatModel implements ChatModel, AutoCloseable {
 
     /** HTTP 错误只提供状态码或故障分类，不将鉴权头、模型地址和响应正文带给调用者。 */
     private String send(String requestJson) {
+        return send(requestJson, false);
+    }
+
+    private String send(String requestJson, boolean attached) {
         try {
             HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(modelUrl))
                     .timeout(REQUEST_TIMEOUT)
@@ -104,6 +219,9 @@ public class OpenAiChatModel implements ChatModel, AutoCloseable {
             HttpRequest request = builder.POST(HttpRequest.BodyPublishers.ofString(requestJson)).build();
             HttpResponse<String> response = httpClient.send(request,
                     HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (attached && response.statusCode() >= 400 && !RETRYABLE_STATUSES.contains(response.statusCode())) {
+                throw new RejectedModelReply("模型服务拒收附件。", 0L, 0L);
+            }
             return requireBody(response);
         } catch (IllegalArgumentException exception) {
             // URI 与请求头的底层异常可能原样引用密钥，不能将其串联到上层异常。

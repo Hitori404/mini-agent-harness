@@ -13,6 +13,11 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.function.Consumer;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+import java.util.stream.Stream;
+import java.io.UncheckedIOException;
 
 /**
  * 管理一次请求的工作区。文件工具只能读写当前会话的文本，技能由各会话共享并只读加载。
@@ -41,6 +46,62 @@ final class Workspace {
     }
 
     /** 检查实际读写目录。无法确定目录不存在时，禁止将该会话交给新调用者。 */
+    /** 列表行号为零，搜索时行号从一开始，仅返回相对路径。 */
+    record Match(String path, int line, String excerpt) {
+    }
+
+    List<Match> find(String query) {
+        if (!hasSessionDirectory()) {
+            return List.of();
+        }
+        List<Match> matches = new ArrayList<>();
+        try {
+            // 先检查根目录的每个祖先；遍历时不跟随链接，实际读文件仍复核所有路径分量。
+            checkPath(sessionFile(".directory-check"), false);
+            try (Stream<Path> entries = Files.walk(sessionDirectory)) {
+                Iterator<Path> files = entries.iterator();
+                while (files.hasNext() && matches.size() < 200) {
+                    Path file = files.next();
+                    if (!Files.isDirectory(file, LinkOption.NOFOLLOW_LINKS)
+                            && !file.getFileName().toString().startsWith(".write-")) {
+                        match(file, query, matches);
+                    }
+                }
+            }
+        } catch (IOException | UncheckedIOException failure) {
+            throw new ToolFailure("无法列举会话目录");
+        }
+        return List.copyOf(matches);
+    }
+
+    private void match(Path file, String query, List<Match> matches) {
+        String path = sessionDirectory.relativize(file).toString().replace('\\', '/');
+        String body = readFile(path);
+        if (query.isEmpty()) {
+            matches.add(new Match(path, 0, ""));
+            return;
+        }
+        String[] lines = body.split("\\R", -1);
+        for (int i = 0; i < lines.length && matches.size() < 200; i++) {
+            int at = lines[i].indexOf(query);
+            if (at >= 0) {
+                int from = Math.max(0, at - 30);
+                matches.add(new Match(path, i + 1, lines[i].substring(from, Math.min(from + 160, lines[i].length()))));
+            }
+        }
+    }
+
+    String edited(String path, String target, String replacement) {
+        String original = readFile(path);
+        int at = original.indexOf(target);
+        if (target.isEmpty() || at < 0 || original.lastIndexOf(target) != at) {
+            throw new ToolFailure("局部编辑需要唯一匹配的非空原文");
+        }
+        String updated = original.substring(0, at) + replacement + original.substring(at + target.length());
+        validateWrite(path, updated);
+        return updated;
+    }
+
     boolean hasSessionDirectory() {
         return !Files.notExists(sessionDirectory, LinkOption.NOFOLLOW_LINKS);
     }

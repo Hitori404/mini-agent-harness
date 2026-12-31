@@ -1,9 +1,16 @@
 package com.xq.miniagent.agent;
 
 import com.xq.miniagent.tool.ToolRegistry;
+import com.xq.miniagent.model.ChatModel;
+import com.xq.miniagent.model.ModelReply;
 
 /** 只绑定一个任务。每次保存成功后才允许执行下一项操作。 */
 public interface CheckpointStore {
+
+    /** 已登记的模型尝试，独立执行器沿用整包协议。 */
+    default ModelReply chat(RunState state, ChatModel model) {
+        return model.Chat(state.input(), state.AvailableTools());
+    }
 
     /** 返回最后已提交的现场，新任务返回 null。 */
     RunState Load();

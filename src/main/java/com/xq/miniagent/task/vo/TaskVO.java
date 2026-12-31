@@ -19,10 +19,13 @@ import java.time.LocalDateTime;
  * @param error 可公开的失败或待核实原因，没有时省略
  * @param approvalId 当前待批编号，非待批状态省略
  * @param approvalDeadline 该申请的数据库本地截止时间，非待批状态省略
+ * @param stopRequested 主动停止时为真，其余省略
+ * @param partialReply 已停止任务的安全正文，不作为成功回答
  * @param result 已有的回答或用量，没有时省略
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record TaskVO(String taskId, String sessionId, String traceId, long sequenceNo, String status,
                      String phase, boolean unconfirmedCost, int retryCount, String nextRetryAt, String error,
-                     String approvalId, LocalDateTime approvalDeadline, @JsonUnwrapped TaskResultVO result) {
+                     String approvalId, LocalDateTime approvalDeadline, Boolean stopRequested, String partialReply,
+                     @JsonUnwrapped TaskResultVO result) {
 }

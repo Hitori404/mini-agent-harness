@@ -6,6 +6,13 @@ import com.xq.miniagent.model.ChatMessage;
 import com.xq.miniagent.model.ModelReply;
 import com.xq.miniagent.model.RejectedModelReply;
 import com.xq.miniagent.task.CheckpointCodec;
+import com.xq.miniagent.task.ExecutionBudget;
+import com.xq.miniagent.model.TokenCounter;
+import com.xq.miniagent.workbench.mapper.VersionMapper;
+import com.xq.miniagent.task.AnswerHub;
+import com.xq.miniagent.task.TaskRecord;
+import com.xq.miniagent.task.service.TaskQueueService;
+import com.xq.miniagent.task.enums.TaskEventType;
 import com.xq.miniagent.task.convert.TaskPersistenceConverter;
 import com.xq.miniagent.task.enums.TaskErrorCode;
 import com.xq.miniagent.task.mapper.StepAttempt;
@@ -25,11 +32,13 @@ import java.util.List;
 @RequiredArgsConstructor
 public class StepJournalServiceImpl implements StepJournalService {
     private final TaskMapper tasks;
+    private final VersionMapper versions;
     private final TaskStepMapper steps;
     private final TaskPersistenceConverter converter;
     private final CheckpointCodec codec;
     private final ObjectMapper mapper;
     private final TaskEventWriter events;
+    private final TaskQueueService queue;
 
     /** {@inheritDoc} 恢复和重试沿用普通读取，不提前获取任务行锁。 */
     @Override
@@ -51,7 +60,16 @@ public class StepJournalServiceImpl implements StepJournalService {
     @Transactional(rollbackFor = Exception.class)
     public void save(RunState state) {
         String json = encodeCheckpoint(state);
+        // 在途工具结束时可能需要原子交接，始终先锁队列再锁任务。
+        boolean toolReceipt = !state.started() && state.toolResult() != null;
+        if (toolReceipt && !queue.isHead(state.request().sessionId(), state.taskId())) {
+            throw new BusinessException(TaskErrorCode.NOT_HEAD);
+        }
         RunState previous = readCheckpoint(state.taskId(), true);
+        boolean stopping = tasks.hasStop(state.taskId());
+        if (stopping && !toolReceipt) {
+            throw new AnswerHub.Stopped();
+        }
         if (state.started()) {
             begin(previous, state);
         } else {
@@ -64,6 +82,14 @@ public class StepJournalServiceImpl implements StepJournalService {
             events.started(state);
         } else {
             events.completed(previous, state);
+            if (stopping) {
+                TaskRecord task = tasks.lockTask(state.taskId());
+                if (tasks.finishStop(state.taskId()) != 1) {
+                    throw new BusinessException(TaskErrorCode.ALREADY_FINISHED);
+                }
+                events.terminal(state.taskId(), TaskEventType.TASK_CANCELLED, null);
+                queue.advance(task);
+            }
         }
     }
 
@@ -90,6 +116,15 @@ public class StepJournalServiceImpl implements StepJournalService {
         String request = state.phase() == RunState.Phase.CALL_MODEL
                 ? mapper.writeValueAsString(new ModelRequest(state.input(), state.AvailableTools()))
                 : mapper.writeValueAsString(state.Call());
+        if (state.request().options() != null) {
+            boolean tool = state.phase() == RunState.Phase.EXECUTE_TOOL;
+            long input = tool ? 0 : TokenCounter.Estimate(request);
+            if (!tool && !state.request().options().files().isEmpty()) {
+                input += versions.inputs(state.taskId()).stream().mapToLong(file -> (file.size() + 2L) / 3).sum();
+            }
+            ExecutionBudget.forLevel(state.request().options().budget())
+                    .require(steps.consumed(state.taskId()), tool, input);
+        }
         steps.insert(converter.toRunningStep(state, request));
     }
 

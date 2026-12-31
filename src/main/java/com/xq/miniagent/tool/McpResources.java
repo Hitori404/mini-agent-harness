@@ -36,7 +36,7 @@ record McpResources(String skill, List<Tool> tools, McpSession session, SandboxL
     }
 
     /** 同一端点每个原名必须唯一，不能用不同别名掩盖两个无法区分的恢复候选项。 */
-    private static void validateRemoteTools(List<ToolDefinition> remoteTools, ToolArguments arguments) {
+    static void validateRemoteTools(List<ToolDefinition> remoteTools, ToolArguments arguments) {
         Set<String> originals = new HashSet<>();
         for (ToolDefinition remote : remoteTools) {
             if (remote.name() == null || remote.name().isBlank() || !originals.add(remote.name())) {

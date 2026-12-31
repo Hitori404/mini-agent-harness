@@ -61,7 +61,7 @@ public final class OpenSandboxGateway implements SandboxGateway {
     @Override
     public String create(String ticket) {
         CreateRequest body = new CreateRequest(new Image(settings.image()), List.of("sleep", "infinity"),
-                settings.ttl().toSeconds(), new Resources("1", "256Mi"), Map.of(TICKET, ticket),
+                settings.ttl().toSeconds(), new Resources("1", ticket.startsWith("analysis-") ? "1Gi" : "256Mi"), Map.of(TICKET, ticket),
                 new Policy("deny", List.of()));
         HttpRequest request = request(ROOT).header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(mapper.writeValueAsBytes(body))).build();

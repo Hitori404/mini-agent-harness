@@ -89,8 +89,9 @@ public class ModelServiceImpl implements ModelService {
         secrets.addAll(List.of(secret, admin, encryptionKey));
         credentials.checkContent(request.name() + "\n" + request.url() + "\n" + request.model(), json, secrets);
         String encrypted = vault.encrypt(profileId, request.url(), secret);
-        Stored saved = converter.toStored(request, profileId, encrypted);
+        Stored saved = converter.toStored(request, profileId, encrypted, previous);
         models.save(saved);
+        models.saveCapabilities(saved);
         if (profileId.equals(current.id())) {
             models.activate(profileId);
         }

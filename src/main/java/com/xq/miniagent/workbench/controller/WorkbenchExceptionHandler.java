@@ -3,6 +3,7 @@ package com.xq.miniagent.workbench.controller;
 import com.xq.miniagent.common.exception.BusinessException;
 import com.xq.miniagent.common.exception.CommonErrorCode;
 import com.xq.miniagent.common.exception.ErrorCode;
+import com.xq.miniagent.tool.ToolFailure;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -28,7 +29,7 @@ public class WorkbenchExceptionHandler {
     }
 
     /** 绑定和格式错误不返回字段值。 */
-    @ExceptionHandler({IllegalArgumentException.class, MethodArgumentNotValidException.class,
+    @ExceptionHandler({IllegalArgumentException.class, ToolFailure.class, MethodArgumentNotValidException.class,
             HttpMessageNotReadableException.class, MethodArgumentTypeMismatchException.class})
     public ResponseEntity<Result<Void>> invalid() {
         return error(CommonErrorCode.INVALID_ARGUMENT);

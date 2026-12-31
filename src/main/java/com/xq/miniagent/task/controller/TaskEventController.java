@@ -4,6 +4,8 @@ import com.xq.miniagent.auth.CallerCredentials;
 import com.xq.miniagent.common.exception.BusinessException;
 import com.xq.miniagent.common.logging.TraceContext;
 import com.xq.miniagent.task.TaskProgressSettings;
+import com.xq.miniagent.task.AnswerHub;
+import com.xq.miniagent.task.service.TaskService;
 import com.xq.miniagent.task.service.TaskEventService;
 import com.xq.miniagent.task.vo.TaskEventVO;
 import jakarta.servlet.AsyncContext;
@@ -41,6 +43,8 @@ public class TaskEventController {
     private final TaskEventService events;
     private final ObjectMapper mapper;
     private final TaskProgressSettings settings;
+    private final TaskService tasks;
+    private final AnswerHub previews;
 
     /** 首连和重连都在打开响应流前鉴权并校验游标，非法游标沿用任务接口的 400 响应。 */
     @GetMapping("/agent/tasks/{taskId}/events")
@@ -49,6 +53,20 @@ public class TaskEventController {
                           HttpServletRequest request, HttpServletResponse response) throws IOException {
         String caller = credentials.authenticate(key);
         long after = events.start(taskId, caller, lastId);
+        open(taskId, request, response, connection -> send(connection, taskId, caller, after));
+    }
+
+    /** 个人密钥鉴权后订阅临时正文。每条连接从快照开始，不消费可回放的进度编号。 */
+    @GetMapping("/agent/tasks/{taskId}/stream")
+    public void preview(@PathVariable String taskId, @RequestHeader(value = "X-API-Key", defaultValue = "") String key,
+                        HttpServletRequest request, HttpServletResponse response) throws IOException {
+        String caller = credentials.authenticate(key);
+        String id = tasks.getOwned(taskId, caller).taskId();
+        open(id, request, response, connection -> answers(connection, id, caller));
+    }
+
+    private void open(String taskId, HttpServletRequest request, HttpServletResponse response, Sender sender)
+            throws IOException {
         response.setContentType(MediaType.TEXT_EVENT_STREAM_VALUE);
         response.setCharacterEncoding(StandardCharsets.UTF_8.name());
         response.setHeader("Cache-Control", "no-store");
@@ -59,7 +77,7 @@ public class TaskEventController {
         Connection connection = new Connection(output);
         output.setWriteListener(connection);
         response.flushBuffer();
-        subscribers.execute(TraceContext.wrap(() -> stream(context, connection, taskId, caller, after)));
+        subscribers.execute(TraceContext.wrap(() -> stream(context, connection, taskId, sender)));
     }
 
     /** 容器停机后停止轮询，避免中断正在执行的 JDBC 查询导致连接池报错。 */
@@ -68,9 +86,9 @@ public class TaskEventController {
         subscribers.shutdown();
     }
 
-    private void stream(AsyncContext context, Connection connection, String taskId, String caller, long after) {
+    private void stream(AsyncContext context, Connection connection, String taskId, Sender sender) {
         try (TraceContext ignored = TraceContext.forTask(TraceContext.traceId(), taskId)) {
-            send(connection, taskId, caller, after);
+            sender.send(connection);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } catch (IOException | BusinessException disconnected) {
@@ -108,6 +126,46 @@ public class TaskEventController {
                 connection.awaitPoll(Math.min(POLL_MILLIS, Math.max(1, heartbeat.toMillis())));
             }
         }
+    }
+
+    private void answers(Connection connection, String id, String caller) throws IOException, InterruptedException {
+        AnswerHub.Snapshot previous = null;
+        long seq = 0;
+        long nextBeat = System.nanoTime() + settings.heartbeat().toNanos();
+        while (!connection.closed && !subscribers.isShutdown() && !Thread.currentThread().isInterrupted()) {
+            AnswerHub.Snapshot now = previews.snapshot(id);
+            if (tasks.getOwned(id, caller).isTerminal()) {
+                return;
+            }
+            boolean reset = previous == null || previous.step() != now.step() || previous.attempt() != now.attempt();
+            if (reset || now.text().length() > previous.text().length()) {
+                String text = reset ? now.text() : now.text().substring(previous.text().length());
+                seq = reset ? 0 : seq + 1;
+                frame(connection, reset ? "snapshot" : "delta", new Frame(id, now.step(), now.attempt(), seq, text));
+            }
+            if (now.limited() && (reset || !previous.limited())) {
+                frame(connection, "limit", new Frame(id, now.step(), now.attempt(), ++seq, ""));
+            }
+            previous = now;
+            if (System.nanoTime() >= nextBeat) {
+                connection.write(": keep-alive\n\n");
+                nextBeat = System.nanoTime() + settings.heartbeat().toNanos();
+            }
+            connection.awaitPoll(POLL_MILLIS);
+        }
+    }
+
+    private void frame(Connection connection, String event, Frame data) throws IOException, InterruptedException {
+        connection.write("event: " + event + "\ndata: " + mapper.writeValueAsString(data) + "\n\n");
+    }
+
+    /** 每次连接从序号零开始，重试或跨步强制替换预览。 */
+    private record Frame(String taskId, int step, int attempt, long seq, String text) {
+    }
+
+    /** 订阅只持有独立的连接与本连接的游标。 */
+    private interface Sender {
+        void send(Connection connection) throws IOException, InterruptedException;
     }
 
     /** 容器只负责通知可写，单个虚拟线程负责有序写入。慢端超时后丢弃本连接的未发页。 */

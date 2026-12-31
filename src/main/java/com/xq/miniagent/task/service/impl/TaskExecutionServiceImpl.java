@@ -133,7 +133,12 @@ public class TaskExecutionServiceImpl implements TaskExecutionService {
         if (failure.RejectedByCheckpoint()) {
             failHead(task, "INVALID", "任务参数或技能无效。");
         } else {
-            failHead(task, "UPSTREAM", "模型回复不可用。");
+            String message = switch (failure.getMessage()) {
+                case "当前模型输入容量不足。", "达到模型轮次上限，最后一轮禁止调用工具",
+                        "工具编号重复或未授权", "本次执行预算已用尽。", "模型服务拒收附件。" -> failure.getMessage();
+                default -> "模型回复不可用。";
+            };
+            failHead(task, "UPSTREAM", message);
         }
     }
 

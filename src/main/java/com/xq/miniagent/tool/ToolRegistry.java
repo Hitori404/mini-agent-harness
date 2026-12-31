@@ -51,10 +51,15 @@ public final class ToolRegistry {
 
     /** 将审阅的原文绑定到本次沙箱写入，null 只授权新建。仅在登记前调用。 */
     public void guardWrite(String original) {
-        if (!(tools.get("write_file") instanceof SandboxTool tool)) {
+        guardWrite("write_file", original);
+    }
+
+    /** 按实际工具名安装本次原文条件。 */
+    public void guardWrite(String name, String original) {
+        if (!(tools.get(name) instanceof SandboxTool tool)) {
             throw new IllegalStateException("文件写入缺少会话沙箱。");
         }
-        tools.put("write_file", new SandboxTool(tool.original(), tool.workspace(), tool.lease(),
+        tools.put(name, new SandboxTool(tool.original(), tool.workspace(), tool.lease(),
                 Optional.ofNullable(original)));
     }
 
