@@ -3,6 +3,8 @@ package com.xq.miniagent.task.vo;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
 
+import java.time.LocalDateTime;
+
 /**
  * 单项任务的公开状态。省略不适用的字段，结果沿用历史协议平铺在同一级。
  * @param taskId 稳定的任务标识
@@ -15,10 +17,12 @@ import com.fasterxml.jackson.annotation.JsonUnwrapped;
  * @param retryCount 已安排的累计重试次数
  * @param nextRetryAt 仅待重试时存在，使用数据库本地时间
  * @param error 可公开的失败或待核实原因，没有时省略
+ * @param approvalId 当前待批编号，非待批状态省略
+ * @param approvalDeadline 该申请的数据库本地截止时间，非待批状态省略
  * @param result 已有的回答或用量，没有时省略
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record TaskVO(String taskId, String sessionId, String traceId, long sequenceNo, String status,
                      String phase, boolean unconfirmedCost, int retryCount, String nextRetryAt, String error,
-                     @JsonUnwrapped TaskResultVO result) {
+                     String approvalId, LocalDateTime approvalDeadline, @JsonUnwrapped TaskResultVO result) {
 }

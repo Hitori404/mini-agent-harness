@@ -25,6 +25,6 @@ public interface TaskService {
     /** 按受理序号升序读取游标 after 之后的任务，limit 限 1 至 100 项，无权访问时返回空列表。 */
     List<TaskRecord> listHistory(String sessionId, long after, int limit, String caller);
 
-    /** 仅取消调用者名下首次执行前的任务，返回提交后的任务状态，已启动时抛出冲突。 */
+    /** 仅取消尚未领取或等待本人审批的任务，等待重试和执行中抛出冲突。 */
     TaskRecord cancel(String taskId, String caller);
 }

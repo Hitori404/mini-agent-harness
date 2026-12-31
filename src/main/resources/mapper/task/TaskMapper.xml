@@ -17,14 +17,21 @@
             <arg column="unconfirmed_cost" javaType="_boolean"/>
             <arg column="retry_count" javaType="_int"/>
             <arg column="next_retry_at" javaType="java.time.LocalDateTime"/>
+            <arg column="submitted_by" javaType="string"/>
+            <arg column="approval_enabled" javaType="_boolean"/>
+            <arg column="approval_id" javaType="string"/>
+            <arg column="deadline" javaType="java.time.LocalDateTime"/>
         </constructor>
     </resultMap>
 
     <sql id="selectTask">
-        SELECT task_id, submission_trace_id, session_id, sequence_no, status, phase,
+        SELECT agent_task.task_id, submission_trace_id, session_id, sequence_no, status, phase,
                request_json, result_json, error_message, failure_kind,
-               unconfirmed_cost, retry_count, next_retry_at
+               unconfirmed_cost, retry_count, next_retry_at, p.submitted_by,
+               COALESCE(p.approval_enabled, FALSE) AS approval_enabled, a.approval_id, a.deadline
         FROM agent_task
+        LEFT JOIN agent_task_policy p ON p.task_id = agent_task.task_id
+        LEFT JOIN agent_task_approval a ON a.waiting_task = agent_task.task_id
     </sql>
 
     <!-- 请求和结果只能随已授权的任务一起读出，禁止先查出其他会话的内容再由 Java 过滤。 -->
@@ -32,17 +39,18 @@
         AND EXISTS (
             SELECT 1 FROM agent_session_owner o
             WHERE o.session_id = agent_task.session_id AND o.owner_id = #{caller}
+              AND (p.approval_enabled IS NOT TRUE OR p.submitted_by = o.owner_id)
         )
     </sql>
 
     <select id="getTask" resultMap="taskRecord">
         <include refid="selectTask"/>
-        WHERE task_id = #{taskId}
+        WHERE agent_task.task_id = #{taskId}
     </select>
 
     <select id="getOwned" resultMap="taskRecord">
         <include refid="selectTask"/>
-        WHERE task_id = #{taskId}
+        WHERE agent_task.task_id = #{taskId}
         <include refid="ownedBy"/>
     </select>
 
@@ -100,6 +108,8 @@
         JOIN agent_session_owner o ON o.session_id = t.session_id
         WHERE t.task_id = #{taskId}
         <include refid="activeOwners"/>
+        AND NOT EXISTS (SELECT 1 FROM agent_task_policy p
+                        WHERE p.task_id = t.task_id AND p.approval_enabled AND p.submitted_by != o.owner_id)
         FOR SHARE OF o
     </select>
 
@@ -112,8 +122,8 @@
 
     <select id="selectTaskForUpdate" resultMap="taskRecord">
         <include refid="selectTask"/>
-        WHERE task_id = #{taskId}
-        FOR UPDATE
+        WHERE agent_task.task_id = #{taskId}
+        FOR UPDATE OF agent_task
     </select>
 
     <!-- UNKNOWN 仍占用队首，只有明确结束的任务才可以跳过。 -->

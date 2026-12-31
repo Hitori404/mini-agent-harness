@@ -15,6 +15,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.SpringApplication;
@@ -28,7 +29,10 @@ import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 
 import javax.sql.DataSource;
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -42,6 +46,7 @@ import java.sql.Statement;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Queue;
@@ -72,6 +77,7 @@ class AgentHttpIT implements HttpHandler {
     Path workspace;
     private final ObjectMapper mapper = new ObjectMapper();
     private final HttpClient client = HttpClient.newHttpClient();
+    private final List<InputStream> streams = new CopyOnWriteArrayList<>();
     private final ExecutorService upstreamWorkers = Executors.newVirtualThreadPerTaskExecutor();
     private final String sessionId = "Study-" + UUID.randomUUID();
     private HttpServer upstream;
@@ -111,6 +117,9 @@ class AgentHttpIT implements HttpHandler {
     private int waitMillis;
     private int retryMillis = 200;
     private int contextTokens = 8192;
+    private boolean approvals;
+    private String approvalTimeout = "30m";
+    private String heartbeat;
 
     /** 在本机随机端口提供模型服务并启动示例。 */
     @BeforeEach
@@ -135,7 +144,8 @@ class AgentHttpIT implements HttpHandler {
                     }
                     return sandbox;
                 }, bean -> bean.setPrimary(true)));
-        application = app.run(
+        List<String> options = new ArrayList<>(List.of(
+                "--agent.approval.enabled=" + approvals, "--agent.approval.timeout=" + approvalTimeout,
                 "--agent.retry-delay-ms=" + retryMillis, "--agent.wait-ms=" + waitMillis,
                 "--agent.sandbox.delay=50ms", "--agent.sandbox.idle=" + idle,
                 "--agent.sandbox.interval=" + interval, "--agent.sandbox.ttl=" + ttl,
@@ -145,15 +155,22 @@ class AgentHttpIT implements HttpHandler {
                 "--spring.datasource.url=" + System.getenv("AGENT_TEST_DB_URL"),
                 "--agent.checkpoint-bytes=" + checkpointBytes, "--agent.context-tokens=" + contextTokens,
                 "--agent.workspace=" + workspace, "--agent.model.url=" + base + "/chat",
-                "--agent.model.name=local", "--agent.model.api-key=local", "--agent.mcp-url=" + base + mcpPath);
+                "--agent.model.name=local", "--agent.model.api-key=local", "--agent.mcp-url=" + base + mcpPath));
+        if (heartbeat != null) {
+            options.add("--agent.events.heartbeat=" + heartbeat);
+        }
+        application = app.run(options.toArray(String[]::new));
         int port = ((WebServerApplicationContext) application).getWebServer().getPort();
         endpoint = URI.create("http://127.0.0.1:" + port + "/agent/run");
     }
 
     /** 先唤醒被测试暂停的调用，再关闭应用和本机服务。初始化或断言失败时也释放客户端与线程。 */
     @AfterEach
-    void stopServers() {
+    void stopServers() throws IOException {
         release.countDown();
+        for (InputStream stream : streams) {
+            stream.close();
+        }
         try (upstreamWorkers; client) {
             try {
                 if (application != null) {
@@ -646,6 +663,11 @@ class AgentHttpIT implements HttpHandler {
             jdbc.execute("DROP TRIGGER " + trigger);
         }
         awaitStatus(task, "RUNNING");
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM agent_task_event WHERE task_id=? AND event_type='TASK_SUCCEEDED'",
+                Integer.class, task.get("taskId").asString()));
+        List<JsonNode> before = readEvents(subscribe(task, "caller", null, 200), 4);
+        assertEquals("MODEL_COMPLETED", before.getLast().get("eventType").asString());
         assertEquals(1, requests.get());
         assertEquals(0, countTurns(jdbc));
         assertEquals(0, jdbc.queryForObject(
@@ -659,6 +681,7 @@ class AgentHttpIT implements HttpHandler {
         assertEquals(1, requests.get());
         jdbc = currentJdbc();
         assertEquals(1, countTurns(jdbc));
+        assertEquals(List.of("TASK_SUCCEEDED"), types(readEvents(subscribe(task, "caller", "4", 200), 0)));
     }
 
     @Test
@@ -844,6 +867,581 @@ class AgentHttpIT implements HttpHandler {
             assertEquals(action.equals("INSERT") ? 1 : 2, listSteps(task).size());
             jdbc = currentJdbc();
         }
+    }
+
+    @Test
+    @DisplayName("同步入口在文件写入前返回待批，重启关闭开关和幂等重提仍需原所有者批准")
+    void waitsForFileApproval() throws Exception {
+        approvals = true;
+        restart();
+        planFile("周二练习并发");
+        String body = requestBody(sessionId, "保存计划");
+        JsonNode task = api("run", "caller", "approval", body, 202);
+        assertEquals("WAITING_APPROVAL", task.path("status").asString());
+        assertFalse(Files.exists(planPath(sessionId)));
+        assertEquals(1, listSteps(task).size());
+        assertEquals(1, requests.get());
+        String path = taskPath(task) + "/approvals/" + task.get("approvalId").stringValue();
+        JsonNode detail = api(path, "caller", null, null, 200);
+        assertEquals("周二练习并发", detail.at("/preview/content").asString());
+        assertEquals(task.get("approvalDeadline"), detail.get("deadline"));
+        api(path, "visitor", null, null, 404);
+        api(path, "manager", null, null, 401);
+        approvals = false;
+        restart();
+        JsonNode again = api("tasks", "caller", "approval", body, 202);
+        assertEquals(task.get("approvalId"), again.get("approvalId"));
+        assertEquals(task.get("approvalDeadline"), again.get("approvalDeadline"));
+        assertEquals(task.get("sequenceNo"), again.get("sequenceNo"));
+        String decision = "{\"decision\":\"APPROVE\"}";
+        api(path + "/decision", "visitor", null, decision, 404);
+        api(path + "/decision", "manager", null, decision, 401);
+        api(path + "/decision", "caller", null, decision, 200);
+        api(path + "/decision", "caller", null, decision, 409);
+        awaitStatus(task, "SUCCEEDED");
+        assertEquals("周二练习并发", Files.readString(planPath(sessionId)));
+        assertEquals(2, requests.get());
+        assertEquals(3, listSteps(task).size());
+    }
+
+    private String approvalPath(JsonNode task) {
+        return taskPath(task) + "/approvals/" + task.get("approvalId").stringValue();
+    }
+
+    private JsonNode decide(JsonNode task, String decision) throws Exception {
+        return api(approvalPath(task) + "/decision", "caller", null,
+                mapper.createObjectNode().put("decision", decision).toString(), 200);
+    }
+
+    private HttpResponse<InputStream> subscribe(JsonNode task, String key, String cursor, int status) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(endpoint.resolve("/agent/" + taskPath(task) + "/events"))
+                .header("X-API-Key", key).timeout(Duration.ofSeconds(10));
+        if (cursor != null) {
+            builder.header("Last-Event-ID", cursor);
+        }
+        HttpResponse<InputStream> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
+        streams.add(response.body());
+        assertEquals(status, response.statusCode());
+        if (status == 200) {
+            assertTrue(response.headers().firstValue("Content-Type").orElseThrow().startsWith("text/event-stream"));
+        } else {
+            response.body().close();
+        }
+        return response;
+    }
+
+    /** 同时检查 SSE 帧编号和 JSON 编号。按指定数量断线，传 0 时一直读取到服务端关闭。 */
+    private List<JsonNode> readEvents(HttpResponse<InputStream> response, int count) throws IOException {
+        List<JsonNode> events = new ArrayList<>();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
+            String line;
+            String id = null;
+            while ((line = reader.readLine()) != null) {
+                if (line.startsWith("id:")) {
+                    id = line.substring(3).strip();
+                } else if (line.startsWith("data:")) {
+                    JsonNode event = mapper.readTree(line.substring(5));
+                    assertEquals(event.path("eventId").asString(), id);
+                    assertFalse(event.path("timestamp").isMissingNode());
+                    assertFalse(event.path("message").asString().isBlank());
+                    events.add(event);
+                    id = null;
+                    if (events.size() == count) {
+                        break;
+                    }
+                }
+            }
+        }
+        return events;
+    }
+
+    private List<String> types(List<JsonNode> events) {
+        return events.stream().map(event -> event.path("eventType").asString()).toList();
+    }
+
+    @Test
+    @Timeout(45)
+    @DisplayName("事件 5 断线并重启，重连只读，普通 HTTP 批准后从 6 接续至 11，历史与实时完全一致")
+    void replaysApprovalTimeline() throws Exception {
+        planFile("周一复习集合");
+        run(sessionId, "初始文件", null, 200);
+        approvals = true;
+        heartbeat = "150ms";
+        restart();
+        planFile("周二练习并发");
+        JsonNode task = api("tasks", "caller", "sse", requestBody(sessionId, "更改私密计划"), 202);
+        List<JsonNode> first = readEvents(subscribe(task, "caller", null, 200), 5);
+        assertEquals(List.of("TASK_ACCEPTED", "TASK_STARTED", "MODEL_STARTED", "MODEL_COMPLETED",
+                "APPROVAL_REQUIRED"), types(first));
+        assertFalse(first.getLast().hasNonNull("attemptNo"));
+        JsonNode waiting = awaitStatus(task, "WAITING_APPROVAL");
+        assertEquals(waiting.get("approvalId"), first.getLast().get("approvalId"));
+        JsonNode preview = api(approvalPath(waiting), "caller", null, null, 200).get("preview");
+        assertEquals("周一复习集合", preview.path("original").asString());
+        assertEquals("- 周一复习集合\n+ 周二练习并发\n", preview.path("diff").asString());
+        restart();
+        try (InputStream idle = subscribe(task, "caller", "5", 200).body()) {
+            assertEquals(':', idle.read());
+        }
+        assertEquals("周一复习集合", Files.readString(planPath(sessionId)));
+        assertEquals(1, listSteps(task).size());
+        HttpResponse<InputStream> live = subscribe(task, "caller", "5", 200);
+        HttpResponse<InputStream> replay = subscribe(task, "caller", null, 200);
+        decide(waiting, "APPROVE");
+        List<JsonNode> tail = readEvents(live, 0);
+        assertEquals(List.of("APPROVAL_DECIDED", "TOOL_STARTED", "TOOL_COMPLETED",
+                "MODEL_STARTED", "MODEL_COMPLETED", "TASK_SUCCEEDED"), types(tail));
+        assertEquals(6, tail.getFirst().get("eventId").intValue());
+        first.addAll(tail);
+        assertEquals(first, readEvents(replay, 0));
+        assertEquals(first, readEvents(subscribe(task, "caller", null, 200), 0));
+        assertTrue(readEvents(subscribe(task, "caller", "11", 200), 0).isEmpty());
+        assertEquals("周二练习并发", Files.readString(planPath(sessionId)));
+        assertEquals(3, listSteps(task).size());
+        assertEquals("SUCCEEDED", tail.getLast().path("status").asString());
+        assertEquals(11, currentJdbc().queryForObject("SELECT COUNT(*) FROM agent_task_event WHERE task_id=?",
+                Integer.class, task.path("taskId").asString()));
+        for (String secret : List.of("周一复习集合", "周二练习并发", "更改私密计划", "plan.md", "caller", "收到")) {
+            assertFalse(first.toString().contains(secret), "事件不应含有测试数据");
+        }
+    }
+
+    private JsonNode waitForApproval(JsonNode task) throws Exception {
+        return awaitStatus(task, "WAITING_APPROVAL");
+    }
+
+    private long fileWrites() {
+        return sandbox.calls.stream().filter(call -> call.endsWith("/WRITE")).count();
+    }
+
+    private JsonNode history(JsonNode task) throws Exception {
+        return api(taskPath(task) + "/approvals", "caller", null, null, 200);
+    }
+
+    @Test
+    @DisplayName("时间和读取免审，同轮覆盖、新建、远端 read 分别暂停，参数脱敏，其他会话独立推进")
+    void approvesOneAttemptAtATime() throws Exception {
+        planFile("旧文");
+        run(sessionId, "建立原文件", null, 200);
+        approvals = true;
+        restart();
+        pendingCalls = """
+                {"choices":[{"message":{"role":"assistant","tool_calls":[
+                {"id":"t","type":"function","function":{"name":"current_time","arguments":"{}"}},
+                {"id":"r","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":\\"plan.md\\"}"}},
+                {"id":"w","type":"function","function":{"name":"write_file",\
+                "arguments":"{\\"path\\":\\"plan.md\\",\\"content\\":\\"覆盖\\"}"}},
+                {"id":"n","type":"function","function":{"name":"write_file",\
+                "arguments":"{\\"path\\":\\"new.txt\\",\\"content\\":\\"新增\\"}"}},
+                {"id":"m","type":"function","function":{"name":"mcp_note_read",\
+                "arguments":"{\\"id\\":7,\\"nested\\":[{\\"token\\":\\"hidden-value\\"}]}"}}]}}]}
+                """;
+        JsonNode task = waitForApproval(api("tasks", "caller", "multiple", requestBody(sessionId, "依次执行"), 202));
+        assertEquals(3, listSteps(task).size());
+        assertEquals(1, fileWrites());
+        assertEquals("旧文", Files.readString(planPath(sessionId)));
+        JsonNode next = api("tasks", "caller", "next", requestBody(sessionId, "同会话"), 202);
+        run(sessionId + "-other", "其他会话", null, 200);
+        awaitStatus(next, "PENDING");
+        String historyPath = taskPath(task) + "/approvals";
+        api(historyPath, "visitor", null, null, 404);
+        api(historyPath, "manager", null, null, 401);
+
+        decide(task, "APPROVE");
+        JsonNode create = waitForApproval(task);
+        assertNotEquals(task.get("approvalId"), create.get("approvalId"));
+        assertEquals("覆盖", Files.readString(planPath(sessionId)));
+        Path created = planPath(sessionId).resolveSibling("new.txt");
+        assertFalse(Files.exists(created));
+        decide(create, "APPROVE");
+        JsonNode remote = waitForApproval(task);
+        assertEquals("新增", Files.readString(created));
+        assertEquals(0, writes.get());
+        JsonNode preview = api(approvalPath(remote), "caller", null, null, 200).get("preview");
+        assertEquals("note.read", preview.path("originalName").asString());
+        assertEquals("note.read", preview.path("description").asString());
+        assertEquals(7, preview.at("/arguments/id").intValue());
+        assertFalse(preview.toString().contains("hidden-value"));
+        decide(remote, "APPROVE");
+        awaitStatus(task, "SUCCEEDED");
+        awaitStatus(next, "SUCCEEDED");
+        assertEquals(3, fileWrites());
+        assertEquals(1, writes.get());
+        assertEquals(3, history(task).size());
+        assertFalse(history(task).toString().contains("hidden-value"));
+        assertFalse(readEvents(subscribe(task, "caller", null, 200), 0).toString().contains("hidden-value"));
+    }
+
+    @Test
+    @DisplayName("新建变覆盖时作废原批准，展示新差异，拒绝或取消不写文件并放行下一任务")
+    void replacesObsoleteApprovalAndCancels() throws Exception {
+        approvals = true;
+        restart();
+        planFile("拟更新");
+        JsonNode first = waitForApproval(api("run", "caller", null, requestBody(sessionId, "创建"), 202));
+        Path file = planPath(sessionId);
+        Files.createDirectories(file.getParent());
+        Files.writeString(file, "另一个版本");
+        decide(first, "APPROVE");
+        JsonNode second = waitForApproval(first);
+        assertNotEquals(first.get("approvalId"), second.get("approvalId"));
+        JsonNode detail = api(approvalPath(second), "caller", null, null, 200);
+        assertEquals("另一个版本", detail.at("/preview/original").asString());
+        assertEquals("INVALIDATED", history(first).at("/0/status").asString());
+        assertEquals("APPROVE", history(first).at("/0/decision").asString());
+        assertEquals("CANCELLED", decide(second, "REJECT").path("status").asString());
+        assertEquals(1, requests.get());
+        List<JsonNode> events = readEvents(subscribe(first, "caller", null, 200), 0);
+        assertEquals(List.of("APPROVAL_DECIDED", "TASK_CANCELLED"), types(events.subList(events.size() - 2, events.size())));
+        assertFalse(types(events).contains("TOOL_STARTED"));
+
+        planFile("取消");
+        JsonNode cancel = waitForApproval(api("run", "caller", null, requestBody(sessionId, "覆盖"), 202));
+        JsonNode next = api("tasks", "caller", "continue", requestBody(sessionId, "继续"), 202);
+        api(taskPath(cancel) + "/cancel", "caller", null, "", 200);
+        awaitStatus(next, "SUCCEEDED");
+        assertEquals("CANCELLED", history(cancel).at("/0/status").asString());
+        assertEquals(3, requests.get());
+        assertEquals(0, fileWrites());
+        assertEquals("另一个版本", Files.readString(file));
+    }
+
+    @Test
+    @DisplayName("审批截止时间跨停机不变，过期后拒绝迟到决定并释放队首")
+    void expiresWithoutExtendingDeadline() throws Exception {
+        approvals = true;
+        approvalTimeout = "2s";
+        restart();
+        planFile("超时");
+        String body = requestBody(sessionId, "限时");
+        JsonNode task = waitForApproval(api("tasks", "caller", "timeout", body, 202));
+        JsonNode again = api("tasks", "caller", "timeout", body, 202);
+        assertEquals(task.get("approvalDeadline"), again.get("approvalDeadline"));
+        JsonNode next = api("tasks", "caller", "later", requestBody(sessionId, "稍后"), 202);
+        stopScheduling();
+        awaitCondition(() -> Boolean.TRUE.equals(currentJdbc().queryForObject(
+                "SELECT deadline <= CURRENT_TIMESTAMP(6) FROM agent_task_approval WHERE approval_id=?",
+                Boolean.class, task.path("approvalId").asString())));
+        approvalTimeout = "1h";
+        restart();
+        assertTrue(awaitStatus(task, "FAILED").get("error").asString().contains("超时"));
+        JsonNode expired = history(task).get(0);
+        assertEquals(task.get("approvalDeadline"), expired.get("deadline"));
+        assertEquals("EXPIRED", expired.path("status").asString());
+        api(approvalPath(task) + "/decision", "caller", null, "{\"decision\":\"APPROVE\"}", 409);
+        awaitStatus(next, "SUCCEEDED");
+        assertFalse(Files.exists(planPath(sessionId)));
+        assertEquals(0, fileWrites());
+    }
+
+    @Test
+    @DisplayName("相反决定并发提交只有一个成功，重复操作不能产生第二次尝试")
+    void settlesApprovalOnce() throws Exception {
+        approvals = true;
+        restart();
+        planFile("仅一次");
+        JsonNode task = waitForApproval(api("run", "caller", null, requestBody(sessionId, "并发"), 202));
+        String path = approvalPath(task) + "/decision";
+        CompletableFuture<HttpResponse<String>> approve = client.sendAsync(
+                buildRequest(path, "caller", null, "{\"decision\":\"APPROVE\"}"), HttpResponse.BodyHandlers.ofString());
+        CompletableFuture<HttpResponse<String>> reject = client.sendAsync(
+                buildRequest(path, "caller", null, "{\"decision\":\"REJECT\"}"), HttpResponse.BodyHandlers.ofString());
+        boolean approved = approve.get(5, TimeUnit.SECONDS).statusCode() == 200;
+        assertEquals(approved ? 409 : 200, reject.get(5, TimeUnit.SECONDS).statusCode());
+        assertEquals(approved ? 200 : 409, approve.join().statusCode());
+        awaitStatus(task, approved ? "SUCCEEDED" : "CANCELLED");
+        assertEquals(approved ? 1 : 0, fileWrites());
+        assertEquals(1, history(task).size());
+        assertEquals(approved ? "APPROVE" : "REJECT", history(task).at("/0/decision").asString());
+    }
+
+    @Test
+    @DisplayName("审批关闭仍可回放，游标错误返回 400，首连和重连均核验会话归属")
+    @Timeout(45)
+    void protectsTimelineAndReportsUsage() throws Exception {
+        failures.add(408);
+        planTool("read_file", mapper.createObjectNode());
+        JsonNode task = api("tasks", "caller", "usage", requestBody(sessionId, "不要公开此消息"), 202);
+        JsonNode result = awaitStatus(task, "SUCCEEDED");
+        for (String cursor : new String[]{null, "1"}) {
+            subscribe(task, "invalid", cursor, 401);
+            subscribe(task, "visitor", cursor, 404);
+            subscribe(task, "manager", cursor, 401);
+        }
+        subscribe(task, "visitor", "bad", 404);
+        for (String cursor : List.of("x", "-1", "1.5", "1000", "9999999999999999999")) {
+            subscribe(task, "caller", cursor, 400);
+        }
+        List<JsonNode> events = readEvents(subscribe(task, "caller", null, 200), 0);
+        assertEquals(List.of("TASK_ACCEPTED", "TASK_STARTED", "MODEL_STARTED", "RETRY_SCHEDULED",
+                "MODEL_STARTED", "MODEL_COMPLETED", "TOOL_STARTED", "TOOL_FAILED", "MODEL_STARTED",
+                "MODEL_COMPLETED", "TASK_SUCCEEDED"), types(events));
+        assertEquals(events.subList(3, events.size()), readEvents(subscribe(task, "caller", "3", 200), 0));
+        JsonNode retry = events.get(3);
+        assertTrue(retry.path("message").asString().contains("200"));
+        assertEquals("PENDING", retry.get("status").asString());
+        assertTrue(retry.at("/usage/inputTokens").isNull());
+        assertTrue(retry.at("/usage/unconfirmedCost").booleanValue());
+        JsonNode steps = listSteps(task);
+        for (int i = 0; i < steps.size(); i++) {
+            JsonNode event = events.get(2 + i * 2);
+            for (String field : List.of("roundNo", "stepNo", "attemptNo")) {
+                assertEquals(steps.get(i).get(field), event.get(field));
+            }
+        }
+        JsonNode totals = events.getLast().get("usage");
+        assertEquals(result.get("inputTokens"), totals.get("inputTokens"));
+        assertEquals(result.get("outputTokens"), totals.get("outputTokens"));
+        assertTrue(totals.get("cost").isNull());
+        assertTrue(totals.get("estimated").booleanValue());
+        assertTrue(totals.get("unconfirmedCost").booleanValue());
+        assertEquals(totals.get("inputTokens").longValue(), events.get(5).at("/usage/inputTokens").longValue()
+                + events.get(9).at("/usage/inputTokens").longValue());
+        assertTrue(events.get(7).hasNonNull("durationMs"));
+        assertFalse(events.toString().contains("不要公开此消息"));
+    }
+
+    @Test
+    @DisplayName("编辑待批参数、远端定义或会话归属都不能放行原批准，无法安全预览时交接队首")
+    void invalidatesArgumentsDefinitionAndOwner() throws Exception {
+        approvals = true;
+        restart();
+        planFile("初稿");
+        JsonNode task = waitForApproval(api("run", "caller", null, requestBody(sessionId, "修改草稿"), 202));
+        currentJdbc().update("""
+                UPDATE agent_task SET checkpoint_json = JSON_SET(checkpoint_json,
+                  '$.reply.message.toolCalls[0].argumentsJson', ?) WHERE task_id=?
+                """, "{\"path\":\"plan.md\",\"content\":\"新稿\"}", task.get("taskId").asString());
+        decide(task, "APPROVE");
+        JsonNode replaced = waitForApproval(task);
+        assertNotEquals(task.get("approvalId"), replaced.get("approvalId"));
+        assertEquals("新稿", api(approvalPath(replaced), "caller", null, null, 200).at("/preview/content").asString());
+        decide(replaced, "REJECT");
+        requestRemoteCall();
+        JsonNode remote = waitForApproval(api("run", "caller", null, requestBody(sessionId, "远端"), 202));
+        changeSchema = true;
+        decide(remote, "APPROVE");
+        awaitStatus(remote, "FAILED");
+        assertEquals("INVALIDATED", history(remote).at("/0/status").asString());
+        assertEquals(0, writes.get());
+        changeSchema = false;
+        planFile("含路径 /home/private/data");
+        JsonNode unsafe = api("tasks", "caller", "unsafe", requestBody(sessionId, "安全拒绝"), 202);
+        awaitStatus(unsafe, "FAILED");
+        assertTrue(history(unsafe).isEmpty());
+        assertEquals(1, listSteps(unsafe).size());
+        planFile("权限变动");
+        JsonNode lost = waitForApproval(api("run", "caller", null, requestBody(sessionId, "失去权限"), 202));
+        currentJdbc().update("UPDATE agent_session_owner SET owner_id='bob' WHERE session_id=?", sessionId);
+        api(approvalPath(lost), "caller", null, null, 404);
+        api(approvalPath(lost), "visitor", null, null, 404);
+        awaitCondition(() -> "FAILED".equals(currentJdbc().queryForObject(
+                "SELECT status FROM agent_task WHERE task_id=?", String.class, lost.get("taskId").asString())));
+        assertNull(currentJdbc().queryForObject("SELECT head_task_id FROM agent_session_queue WHERE session_id=?",
+                String.class, sessionId));
+        assertEquals(0, fileWrites());
+    }
+
+    @Test
+    @Timeout(45)
+    @DisplayName("远端结果不明保持订阅，管理员允许重试后原操作必须重新审批")
+    void requiresFreshApprovalAfterResolution() throws Exception {
+        approvals = true;
+        restart();
+        dropBeforeWrite = true;
+        requestRemoteCall();
+        JsonNode first = waitForApproval(api("run", "caller", null, requestBody(sessionId, "写入远端"), 202));
+        decide(first, "APPROVE");
+        awaitStatus(first, "UNKNOWN");
+        restart();
+        awaitStatus(first, "UNKNOWN");
+        HttpResponse<InputStream> live = subscribe(first, "caller", null, 200);
+        String retry = attachAttempt(first, """
+                {"decision":"RETRY","reason":"已核实未执行","notExecuted":true,"executionStopped":true,"safeToRetry":true}
+                """);
+        dropBeforeWrite = false;
+        api(taskPath(first) + "/resolve", "manager", null, retry, 200);
+        JsonNode second = waitForApproval(first);
+        assertNotEquals(first.get("approvalId"), second.get("approvalId"));
+        assertEquals(0, writes.get());
+        assertEquals(2, listSteps(first).size());
+        assertEquals(2, history(first).at("/1/attemptNo").intValue());
+        decide(second, "APPROVE");
+        awaitStatus(first, "SUCCEEDED");
+        JsonNode steps = listSteps(first);
+        assertEquals(steps.get(1).get("operationId"), steps.get(2).get("operationId"));
+        assertEquals(1, writes.get());
+        List<JsonNode> events = readEvents(live, 0);
+        assertEquals(List.of("RESOLUTION_REQUIRED", "RESOLUTION_COMPLETED", "APPROVAL_REQUIRED",
+                "APPROVAL_DECIDED", "TOOL_STARTED"), types(events.subList(7, 12)));
+        assertEquals(2, events.get(11).get("attemptNo").intValue());
+        assertEquals(second.get("approvalId"), events.get(11).get("approvalId"));
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "AGENT_TEST_FAULTS", matches = "true")
+    @DisplayName("批准后未登记就重启可沿用复核，回执已提交但步骤回滚时只补结果")
+    void restoresApprovedAttemptAndReceipt() throws Exception {
+        approvals = true;
+        restart();
+        planFile("已核验");
+        JsonNode task = waitForApproval(api("run", "caller", null, requestBody(sessionId, "保存"), 202));
+        stopScheduling();
+        assertEquals("PENDING", decide(task, "APPROVE").path("status").asString());
+        assertEquals(1, listSteps(task).size());
+        assertEquals(0, fileWrites());
+        String trigger = "approved_" + sessionId.replace("-", "");
+        currentJdbc().execute("CREATE TRIGGER " + trigger + " BEFORE UPDATE ON agent_task_step FOR EACH ROW "
+                + "BEGIN IF NEW.task_id='" + task.path("taskId").asString() + "' AND NEW.step_no=2 "
+                + "THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test'; END IF; END");
+        try {
+            restart();
+            awaitCondition(() -> fileWrites() == 1);
+            stopScheduling();
+        } finally {
+            currentJdbc().execute("DROP TRIGGER " + trigger);
+        }
+        assertEquals("已核验", Files.readString(planPath(sessionId)));
+        assertEquals("RUNNING", listSteps(task).at("/1/status").asString());
+        restart();
+        awaitStatus(task, "SUCCEEDED");
+        assertEquals(1, fileWrites());
+        assertEquals(1, history(task).size());
+        assertEquals(2, requests.get());
+        List<String> events = types(readEvents(subscribe(task, "caller", "5", 200), 0));
+        assertEquals(List.of("APPROVAL_DECIDED", "TOOL_STARTED", "TOOL_COMPLETED",
+                "MODEL_STARTED", "MODEL_COMPLETED", "TASK_SUCCEEDED"), events);
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "AGENT_TEST_FAULTS", matches = "true")
+    @DisplayName("批准写入后的回执事务失败进入 UNKNOWN，重启后管理员补录不会重写")
+    void confirmsApprovedWriteWithoutReplay() throws Exception {
+        approvals = true;
+        restart();
+        planFile("仅写一次");
+        JsonNode task = waitForApproval(api("run", "caller", null, requestBody(sessionId, "写计划"), 202));
+        String trigger = "lost_" + sessionId.replace("-", "");
+        currentJdbc().execute("CREATE TRIGGER " + trigger + " BEFORE UPDATE ON agent_session_sandbox FOR EACH ROW "
+                + "BEGIN IF NEW.session_id='" + sessionId + "' AND NEW.write_task IS NOT NULL "
+                + "THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test'; END IF; END");
+        try {
+            decide(task, "APPROVE");
+            awaitStatus(task, "UNKNOWN");
+        } finally {
+            currentJdbc().execute("DROP TRIGGER " + trigger);
+        }
+        restart();
+        awaitStatus(task, "UNKNOWN");
+        assertEquals("仅写一次", Files.readString(planPath(sessionId)));
+        String confirmation = attachAttempt(task, """
+                {"decision":"CONFIRM","reason":"核对写入","result":"已保存"}
+                """);
+        api(taskPath(task) + "/resolve", "manager", null, confirmation, 200);
+        awaitStatus(task, "SUCCEEDED");
+        assertEquals(1, fileWrites());
+        assertEquals(1, history(task).size());
+        assertEquals("CONFIRM", listSteps(task).at("/1/decision").asString());
+    }
+
+    @Test
+    @Timeout(45)
+    @DisplayName("存量终态任务仍能读取详情和步骤，订阅不会创建或推断历史事件")
+    void doesNotInventOldEvents() throws Exception {
+        String id = UUID.randomUUID().toString();
+        currentJdbc().update("INSERT INTO agent_session_owner(session_id,owner_id) VALUES (?, 'alice')", sessionId);
+        currentJdbc().update("""
+                INSERT INTO agent_task(task_id,submission_trace_id,session_id,sequence_no,request_json,status)
+                VALUES (?,?,?,1,'{}','CANCELLED')
+                """, id, UUID.randomUUID().toString(), sessionId);
+        JsonNode task = api("tasks/" + id, "caller", null, null, 200);
+        assertEquals("CANCELLED", task.path("status").asString());
+        assertTrue(listSteps(task).isEmpty());
+        assertTrue(readEvents(subscribe(task, "caller", null, 200), 0).isEmpty());
+        assertEquals(0, currentJdbc().queryForObject("SELECT COUNT(*) FROM agent_task_event WHERE task_id=?",
+                Integer.class, id));
+    }
+
+    @Test
+    @Timeout(45)
+    @DisplayName("排队期间默认约十五秒收到无编号心跳，另一端断开不影响取消和游标补收")
+    void keepsPendingStreamAlive() throws Exception {
+        stopScheduling();
+        JsonNode pending = api("tasks", "caller", "pulse", requestBody(sessionId, "保持连接"), 202);
+        List<JsonNode> initial = readEvents(subscribe(pending, "caller", null, 200), 1);
+        assertEquals(List.of("TASK_ACCEPTED"), types(initial));
+        long start = System.nanoTime();
+        HttpResponse<InputStream> idle = subscribe(pending, "caller", "1", 200);
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(idle.body(), StandardCharsets.UTF_8))) {
+            assertEquals(": keep-alive", reader.readLine());
+            assertEquals("", reader.readLine());
+            long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue(elapsed >= 14_500 && elapsed < 22_000, Long.toString(elapsed));
+            api(taskPath(pending) + "/cancel", "caller", null, "", 200);
+            assertEquals("id: 2", reader.readLine());
+            assertTrue(reader.readLine().contains("TASK_CANCELLED"));
+            assertEquals("", reader.readLine());
+            assertNull(reader.readLine());
+        }
+        List<JsonNode> tail = readEvents(subscribe(pending, "caller", "1", 200), 0);
+        assertEquals(List.of("TASK_CANCELLED"), types(tail));
+        assertEquals(2, tail.getFirst().get("eventId").intValue());
+        assertEquals(0, requests.get());
+    }
+
+    @Test
+    @DisplayName("受理时固定策略和时限，切换配置后两个入口均复用同一任务")
+    void fixesApprovalPolicyAtAcceptance() throws Exception {
+        stopScheduling();
+        planFile("无需审批");
+        String body = requestBody(sessionId, "原任务");
+        JsonNode original = api("tasks", "caller", "old", body, 202);
+        approvals = true;
+        approvalTimeout = "7m";
+        restart();
+        awaitStatus(original, "SUCCEEDED");
+        JsonNode repeated = api("run", "caller", "old", body, 200);
+        assertEquals(original.get("taskId"), repeated.get("taskId"));
+        assertTrue(history(original).isEmpty());
+        stopScheduling();
+        planFile("需要审批");
+        String second = requestBody(sessionId, "新任务");
+        JsonNode queued = api("tasks", "caller", "new", second, 202);
+        approvals = false;
+        approvalTimeout = "1s";
+        restart();
+        JsonNode waiting = waitForApproval(queued);
+        assertEquals(420, currentJdbc().queryForObject("""
+                SELECT TIMESTAMPDIFF(SECOND, requested_at, deadline) FROM agent_task_approval WHERE approval_id=?
+                """, Integer.class, waiting.get("approvalId").asString()));
+        assertEquals(waiting.get("approvalId"), api("run", "caller", "new", second, 202).get("approvalId"));
+        assertEquals("无需审批", Files.readString(planPath(sessionId)));
+        decide(waiting, "REJECT");
+        planFile("新配置");
+        run(sessionId, "按当前开关执行", null, 200);
+        assertEquals("新配置", Files.readString(planPath(sessionId)));
+    }
+
+    @Test
+    @DisplayName("原文含认证信息时禁止预览和覆盖，不把敏感内容写入事件或审批摘要")
+    void protectsSensitiveOriginal() throws Exception {
+        run(sessionId, "先建立归属", null, 200);
+        approvals = true;
+        restart();
+        Path file = planPath(sessionId);
+        Files.createDirectories(file.getParent());
+        String privateText = "Authorization: Bearer example-secret-value";
+        Files.writeString(file, privateText);
+        planFile("不应写入");
+        JsonNode task = api("tasks", "caller", "protected", requestBody(sessionId, "修改计划"), 202);
+        awaitStatus(task, "FAILED");
+        assertTrue(history(task).isEmpty());
+        assertEquals(0, fileWrites());
+        assertEquals(privateText, Files.readString(file));
+        assertEquals(0, currentJdbc().queryForObject("""
+                SELECT COUNT(*) FROM agent_task_event WHERE task_id=?
+                  AND CONCAT_WS(' ',message,tool_name,usage_json) REGEXP 'example-secret-value|不应写入|修改计划|plan.md'
+                """, Integer.class, task.get("taskId").asString()));
     }
 
     /** 通过同一个模型协议发送内置工具，不向业务接口公开沙箱编号。 */
@@ -1431,6 +2029,12 @@ class AgentHttpIT implements HttpHandler {
         assertEquals(inputs.get(8), inputs.get(9));
         JsonNode steps = listSteps(task);
         assertEquals(17, steps.size());
+        List<JsonNode> replay = readEvents(subscribe(task, "caller", null, 200), 0);
+        assertEquals(37, replay.size());
+        for (int index = 0; index < replay.size(); index++) {
+            assertEquals(index + 1, replay.get(index).get("eventId").intValue());
+        }
+        assertEquals(replay.subList(31, 37), readEvents(subscribe(task, "caller", "31", 200), 0));
         // 前两次请求没有已知用量，第三次才收到本轮回答。
         for (int i = 0; i < 3; i++) {
             JsonNode step = steps.get(14 + i);
@@ -1960,6 +2564,8 @@ class AgentHttpIT implements HttpHandler {
         assertEquals(expected, api(taskPath(failed), "caller", null, null, 200).get("inputTokens").toString());
         JsonNode history = api("sessions/" + sessionId + "/tasks", "caller", null, null, 200);
         assertEquals(expected, history.get("tasks").get(0).get("inputTokens").toString());
+        List<JsonNode> events = readEvents(subscribe(failed, "caller", null, 200), 0);
+        assertEquals(expected, events.getLast().at("/usage/inputTokens").toString());
     }
 
     @Test

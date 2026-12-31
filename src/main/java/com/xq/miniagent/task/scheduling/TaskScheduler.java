@@ -9,6 +9,7 @@ import com.xq.miniagent.model.TemporaryModelFailure;
 import com.xq.miniagent.sandbox.SandboxFault;
 import com.xq.miniagent.sandbox.service.SessionSandboxService;
 import com.xq.miniagent.task.TaskRecord;
+import com.xq.miniagent.task.service.ApprovalService;
 import com.xq.miniagent.task.service.StepJournalService;
 import com.xq.miniagent.task.service.TaskExecutionService;
 import com.xq.miniagent.task.service.TaskRecoveryService;
@@ -25,6 +26,8 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
 
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -36,6 +39,7 @@ import java.util.concurrent.Executors;
 @ConditionalOnProperty(name = "agent.scheduling", matchIfMissing = true)
 public class TaskScheduler implements SmartInitializingSingleton {
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
+    private final Set<String> activeSessions = ConcurrentHashMap.newKeySet();
     private final TaskExecutionService execution;
     private final TaskRecoveryService recovery;
     private final TaskRetryService retry;
@@ -44,6 +48,7 @@ public class TaskScheduler implements SmartInitializingSingleton {
     private final ObjectMapper mapper;
     private final SessionSandboxService sandboxes;
     private final ExampleRunResourceProvider resources;
+    private final ApprovalService approvals;
 
     /** 按独立周期续期及回收，等待模型、等待重试和 UNKNOWN 均不视为空闲。 */
     @Scheduled(fixedDelayString = "${agent.sandbox.interval}")
@@ -65,6 +70,7 @@ public class TaskScheduler implements SmartInitializingSingleton {
     @Scheduled(fixedDelayString = "${agent.scan-ms:1000}")
     public void scan() {
         try (TraceContext ignored = TraceContext.forTask(null, null)) {
+            approvals.expireDue();
             for (String taskId : execution.listDue()) {
                 workers.execute(TraceContext.wrap(() -> claimAndRun(taskId)));
             }
@@ -91,7 +97,16 @@ public class TaskScheduler implements SmartInitializingSingleton {
         }
         try (TraceContext ignored = TraceContext.forTask(task.submissionTraceId(), taskId)) {
             try {
-                execute(task);
+                // 暂停事务已提交时上一次的 MCP 和沙箱可能尚未归还。不可把正在关闭的租约当成重启残留。
+                if (!activeSessions.add(task.sessionId())) {
+                    execution.defer(task);
+                    return;
+                }
+                try {
+                    execute(task);
+                } finally {
+                    activeSessions.remove(task.sessionId());
+                }
             } catch (RuntimeException failure) {
                 // 先在任务上下文中记录再恢复扫描上下文，不把驱动异常中的 SQL 和参数带入日志。
                 log.error("任务暂停 type={}", failure.getClass().getSimpleName());
@@ -107,8 +122,11 @@ public class TaskScheduler implements SmartInitializingSingleton {
             if (!task.sessionId().equals(request.sessionId())) {
                 throw new IllegalArgumentException("请求与获准会话不符。");
             }
-            state = agent.resumeWithResources(request, task.taskId(), new TaskCheckpoints(task.taskId(), journal),
+            state = agent.resumeWithResources(request, task.taskId(), new TaskCheckpoints(task, journal, approvals),
                     (sessionId, skill) -> resources.openSandbox(sessionId, skill, sandboxes.open(task)));
+        } catch (TaskCheckpoints.Paused paused) {
+            // 申请或明确失败已提交，资源由执行循环关闭，后续仅由调度器重新领取。
+            return;
         } catch (SandboxFault failure) {
             if (failure.kind() == SandboxFault.Kind.UNCERTAIN) {
                 execution.defer(task);

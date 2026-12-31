@@ -6,6 +6,7 @@ import com.xq.miniagent.task.CheckpointCodec;
 import com.xq.miniagent.task.TaskRecord;
 import com.xq.miniagent.task.dto.ResolutionDTO;
 import com.xq.miniagent.task.enums.TaskErrorCode;
+import com.xq.miniagent.task.enums.TaskEventType;
 import com.xq.miniagent.task.mapper.StepAttempt;
 import com.xq.miniagent.task.mapper.TaskMapper;
 import com.xq.miniagent.task.mapper.TaskResolutionUpdate;
@@ -29,6 +30,7 @@ public class ResolutionServiceImpl implements ResolutionService {
     private final TaskMapper tasks;
     private final TaskStepMapper steps;
     private final ObjectMapper mapper;
+    private final TaskEventWriter events;
 
     /** {@inheritDoc} 按原顺序先确认任务需要核实，再校验理由和安全声明。 */
     @Override
@@ -51,7 +53,13 @@ public class ResolutionServiceImpl implements ResolutionService {
         if (changed != 1 || tasks.applyResolution(taskUpdate(taskId, outcome.state(), terminate)) != 1) {
             throw new BusinessException(TaskErrorCode.ALREADY_RESOLVED);
         }
+        events.resolution(before, switch (resolution.decision()) {
+            case CONFIRM -> "管理员已补录结果";
+            case RETRY -> "管理员已允许安全重试";
+            case TERMINATE -> "管理员已终止任务";
+        });
         if (terminate) {
+            events.terminal(taskId, TaskEventType.TASK_FAILED, null);
             queue.advance(task);
         }
         return queue.getTask(taskId);

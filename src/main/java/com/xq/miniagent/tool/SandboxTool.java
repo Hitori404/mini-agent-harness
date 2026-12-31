@@ -3,8 +3,16 @@ package com.xq.miniagent.tool;
 import com.xq.miniagent.sandbox.SandboxLease;
 import tools.jackson.databind.node.ObjectNode;
 
+import java.util.Optional;
+
 /** 复用内置工具的定义与校验。容器只取得获准文本，不取得用户路径、调用凭据或执行权限。 */
-record SandboxTool(LocalTool original, Workspace workspace, SandboxLease lease) implements Tool {
+record SandboxTool(LocalTool original, Workspace workspace, SandboxLease lease, Optional<String> reviewed)
+        implements Tool {
+
+    /** 未启用审批时不限制原文，启用后空 Optional 表示只允许新建。 */
+    SandboxTool(LocalTool original, Workspace workspace, SandboxLease lease) {
+        this(original, workspace, lease, null);
+    }
 
     /** {@inheritDoc} */
     @Override
@@ -42,7 +50,13 @@ record SandboxTool(LocalTool original, Workspace workspace, SandboxLease lease) 
                 String content = args.get("content").stringValue();
                 workspace.validateWrite(path, content);
                 String result = requireSame(content, lease.write(content));
-                yield workspace.publish(path, result, replace -> lease.commit(context, argumentsJson, replace));
+                yield workspace.publish(path, result, replace -> lease.commit(context, argumentsJson, () -> {
+                    // 登记后沙箱仍可能耗时，在原子替换前再次阻止覆盖未审阅的版本。
+                    if (reviewed != null && !reviewed.equals(Optional.ofNullable(workspace.readOriginal(path)))) {
+                        throw new ToolFailure("文件已变化，未执行覆盖");
+                    }
+                    replace.run();
+                }));
             }
             default -> throw new IllegalStateException("未授权的内置工具。");
         };

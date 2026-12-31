@@ -114,7 +114,9 @@ public final class ReActAgent implements ResumableAgent {
         while (state.phase() != RunState.Phase.FINISH) {
             ConversationContext conversation = new ConversationContext(state.context());
             RunState started = beginStep(state, tools, conversation);
-            if (checkpoints != null) {
+            if (checkpoints != null && started.phase() == RunState.Phase.EXECUTE_TOOL) {
+                checkpoints.beginTool(started, tools);
+            } else if (checkpoints != null) {
                 checkpoints.Save(started);
             }
             log.debug("执行外部调用 round={} step={} phase={} attempt={}",

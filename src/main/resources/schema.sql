@@ -97,3 +97,59 @@ CREATE TABLE IF NOT EXISTS agent_task_step (
     UNIQUE KEY step_attempt (task_id, step_no, attempt_no),
     FOREIGN KEY (task_id) REFERENCES agent_task(task_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 单独建表，已有任务不需要改列、重写检查点或补造历史。事件编号随业务事务一起回滚。
+CREATE TABLE IF NOT EXISTS agent_task_policy (
+    task_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    submitted_by VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin,
+    approval_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    approval_timeout_micros BIGINT,
+    last_event_id BIGINT NOT NULL DEFAULT 0,
+    FOREIGN KEY (task_id) REFERENCES agent_task(task_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 待批时还没有步骤行。仅保存摘要与校验值，详情由原检查点和已验证的会话文件生成。
+CREATE TABLE IF NOT EXISTS agent_task_approval (
+    request_no BIGINT AUTO_INCREMENT PRIMARY KEY,
+    approval_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,
+    task_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    owner_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    round_no INT NOT NULL,
+    step_no INT NOT NULL,
+    attempt_no INT NOT NULL,
+    tool_name VARCHAR(64) NOT NULL,
+    summary VARCHAR(128) NOT NULL,
+    fingerprint CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    approval_status VARCHAR(16) NOT NULL DEFAULT 'WAITING',
+    requested_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    deadline DATETIME(6) NOT NULL,
+    decision VARCHAR(16),
+    decided_by VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin,
+    reason TEXT,
+    decided_at DATETIME(6),
+    invalidated_at DATETIME(6),
+    invalid_reason VARCHAR(128),
+    waiting_task CHAR(36) CHARACTER SET ascii COLLATE ascii_bin
+        GENERATED ALWAYS AS (IF(approval_status = 'WAITING', task_id, NULL)) STORED UNIQUE,
+    INDEX approval_history (task_id, request_no),
+    INDEX approval_expiry (approval_status, deadline),
+    FOREIGN KEY (task_id) REFERENCES agent_task(task_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS agent_task_event (
+    task_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    event_id BIGINT NOT NULL,
+    event_type VARCHAR(32) NOT NULL,
+    occurred_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    status VARCHAR(16) NOT NULL,
+    message VARCHAR(160) NOT NULL,
+    round_no INT,
+    step_no INT,
+    attempt_no INT,
+    tool_name VARCHAR(64),
+    approval_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin,
+    duration_ms BIGINT,
+    usage_json JSON,
+    PRIMARY KEY (task_id, event_id),
+    FOREIGN KEY (task_id) REFERENCES agent_task(task_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

@@ -5,6 +5,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /** 为一次任务建立按名称查找的工具表，保留登记顺序。 */
@@ -39,6 +40,22 @@ public final class ToolRegistry {
             return "未注册工具";
         }
         return name.replaceAll("[\\p{Cc}\\p{Zl}\\p{Zp}]", "_");
+    }
+
+    /** 核对实际恢复到原别名的工具，目录缺失或用途变化时拒绝沿用批准。 */
+    public boolean matchesApproval(ToolIdentity identity) {
+        Tool tool = tools.get(identity.definition().name());
+        return tool != null && tool.Matches(identity)
+                && tool.Definition().description().equals(identity.definition().description());
+    }
+
+    /** 将审阅的原文绑定到本次沙箱写入，null 只授权新建。仅在登记前调用。 */
+    public void guardWrite(String original) {
+        if (!(tools.get("write_file") instanceof SandboxTool tool)) {
+            throw new IllegalStateException("文件写入缺少会话沙箱。");
+        }
+        tools.put("write_file", new SandboxTool(tool.original(), tool.workspace(), tool.lease(),
+                Optional.ofNullable(original)));
     }
 
     /** 不提供执行上下文，错误分类与 {@link #Execute(ToolCall, ToolExecutionContext)} 相同。 */

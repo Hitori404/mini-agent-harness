@@ -8,12 +8,12 @@ import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 
 /** 提供本地和远端工具共用的参数解析，以及内置工具的字符串参数定义。 */
-final class ToolArguments {
+public final class ToolArguments {
 
     private final ObjectMapper objectMapper;
 
     /** 使用应用的 objectMapper 处理 JSON。 */
-    ToolArguments(ObjectMapper objectMapper) {
+    public ToolArguments(ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
     }
 
@@ -44,7 +44,7 @@ final class ToolArguments {
      * @return 工具参数对象
      * @throws ToolFailure 输入为空、格式错误或不是单个对象时抛出，消息不含原始参数
      */
-    ObjectNode parse(String arguments) {
+    public ObjectNode parse(String arguments) {
         if (arguments == null || arguments.isBlank()) {
             throw new ToolFailure("工具参数不能为空，无参数时请传 {}");
         }

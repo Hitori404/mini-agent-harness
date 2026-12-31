@@ -114,7 +114,7 @@ Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/age
 | --- | --- | --- |
 | `AGENT_SANDBOX_IDLE` | 30m | 从队列清空开始计算的保留时间 |
 | `AGENT_SANDBOX_TTL` | 60m | 创建与续期时长，至少 60 秒且整秒值须大于空闲时间加维护周期，并符合管理服务上限 |
-| `AGENT_SANDBOX_INTERVAL` | 5m | 维护周期。运行、等待重试和 UNKNOWN 都占用队首。交接前再续期，回收前锁定队列复核 |
+| `AGENT_SANDBOX_INTERVAL` | 5m | 维护周期。运行、等待重试、等待审批和 UNKNOWN 都占用队首。交接前再续期，回收前锁定队列复核 |
 | `AGENT_SANDBOX_TIMEOUT` | 20s | 连接就绪及各次管理、工具调用的超时，各阶段耗时会累加 |
 | `AGENT_SANDBOX_RETRIES` | 2 | 准备阶段确认未执行时的额外重试次数，范围 0 至 20 |
 | `AGENT_SANDBOX_DELAY` | 1s | 准备重试及待核实绑定的再次查询间隔，实际派发也受扫描周期影响 |
@@ -133,7 +133,7 @@ Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/age
 
 新会话在首次受理成功时绑定调用者。查询、提交和取消别人的任务返回 404，查询别人的历史返回空列表。管理员的核实接口沿用独立凭据。该约束适用于 HTTP 服务，只有受信任的应用代码才能直接使用 Java 接口和工作区。
 
-已有问答、任务、队列或会话文件的会话不能由请求自动认领。归属未分配或调用者已停用时，任务暂停调度。管理员核实归属后才能在 `agent_session_owner` 中登记调用者。
+已有问答、任务、队列或会话文件的会话不能由请求自动认领。归属未分配或调用者已停用时，普通任务暂停调度，已启用审批的任务在队首复核失权后失败。管理员核实归属后才能在 `agent_session_owner` 中登记调用者。
 
 ## 持久化任务
 
@@ -141,13 +141,35 @@ Invoke-RestMethod -Method Post -Headers $headers -Uri 'http://127.0.0.1:8080/age
 
 - `POST /agent/run` 允许省略幂等键，每次省略都会创建任务。正常完成返回原有回答和用量，首次等待中遇到参数或上游错误仍返回 400 或 502。
 - `POST /agent/tasks` 接收相同正文，必须提供 `Idempotency-Key`。首次受理返回 202。两种入口在同一会话内共享幂等键，重复提交已结束的任务返回 200，改变消息或技能返回 409。键限 1 至 128 个可见 ASCII 字符。
-- 同步等待到期或进入 UNKNOWN 返回 202。用 `GET /agent/tasks/{taskId}` 查看状态。每次请求分配独立的 `traceId`，任务编号和会话内序号保持不变。
+- 同步等待到期或进入 `WAITING_APPROVAL`、`UNKNOWN` 返回 202。用 `GET /agent/tasks/{taskId}` 查看状态。每次请求分配独立的 `traceId`，任务编号和会话内序号保持不变。
 - `AGENT_WAIT_MS` 默认 120000 毫秒，`AGENT_SCAN_MS` 默认 1000 毫秒。等待结束不影响后台任务。
 - `GET /agent/sessions/{sessionId}/tasks?after=0&limit=20` 按受理序号升序返回 `tasks`。下一页把 after 换成末项的 sequenceNo，limit 范围 1 至 100。
 - `GET /agent/tasks/{taskId}/steps` 按步骤和尝试顺序返回记录。没有收到回复时 Token 数为空，`unconfirmedCost` 表示可能额外计费，`estimated` 表示已收到回复但用量由本地估算。
 - 如果模型回复因检查点超限或包含凭据而被拒收，任务失败，正文不会写入检查点、步骤结果或问答。步骤和任务结果仍保留已知或估算的用量，以及此前未确认的费用标记。
-- `POST /agent/tasks/{taskId}/cancel` 只能取消从未开始过的 PENDING 任务。取消队首与放行下一项在同一事务中完成。等待重试时取消会返回 409。
+- `POST /agent/tasks/{taskId}/cancel` 可取消首次领取前的 `PENDING` 任务或 `WAITING_APPROVAL` 任务。取消队首与放行下一项在同一事务中完成。等待重试时取消会返回 409。
 - `AGENT_MAX_RETRIES` 默认 3，`AGENT_RETRY_DELAY_MS` 默认 2000。首次请求后依次等待 2、4、8 秒。每次外部调用前后保存检查点，`AGENT_CHECKPOINT_BYTES` 默认 4194304 字节，超出限制停止调用。
+
+### 审批工具调用
+
+`AGENT_APPROVAL_ENABLED` 默认 `false`。开启后，两个 HTTP 入口受理的新任务逐项审批 `write_file` 和所有远端 MCP 调用。内置 `read_file` 和 `current_time` 免审。任务首次入队时保存开关和 `AGENT_APPROVAL_TIMEOUT`（默认 `30m`）。每次申请从首次保存起计时，重连、重启和幂等重提都不延长截止时间。直接 Java 调用和独立执行器沿用原行为。
+
+以下路径相对 `/agent/tasks/{taskId}`。每次请求都使用所有者的个人 `X-API-Key` 请求头。密钥不能写进 URL。
+
+1. 任务处于 `WAITING_APPROVAL` 时，从任务详情取得 `approvalId` 与数据库本地时间 `approvalDeadline`。任务仍占队首，执行线程和外部连接已释放，`/steps` 中尚无待批尝试。
+2. 用 `GET /approvals/{approvalId}` 查看 `preview`。新建文件提供 `path`、`content`，覆盖另有 `original`、`diff`。远端提供 `originalName`、`description`、脱敏的 `arguments`。只在预览仍与申请匹配时展示。用 `GET /approvals` 查看历次申请、失效原因和决定，不含正文。
+3. 向 `POST /approvals/{approvalId}/decision` 提交 `{"decision":"APPROVE","reason":"已核对变更"}` 或 `{"decision":"REJECT"}`。理由可选。批准后重新领取原任务并复核，重复或迟到的决定返回 409。每个批准只适用一次尝试，管理员允许重试后也须重新申请。
+4. 目标文件或参数变化时，旧申请标为 `INVALIDATED`，仍可执行的操作换新编号重新审批。原工具无法匹配、内容无法安全预览、失权或超时均使任务进入 `FAILED` 并交接队首。拒绝或主动取消进入 `CANCELLED`，此前生效的操作保留。
+
+### 回放任务进度
+
+即使关闭审批，所有者也可用支持自定义请求头的流式 HTTP 客户端访问 `GET /agent/tasks/{taskId}/events`。成功响应为 `text/event-stream`。每帧的 `id` 与 JSON 数据中的 `eventId` 一致，按 `(taskId, eventId)` 去重。
+
+- 首连从最早的已保存事件开始。断开后用个人凭据和请求头 `Last-Event-ID: 5` 从事件 6 接续。格式错误、负数或超过当前最新编号时返回 400，未建立订阅。重连不会触发执行或重新审批。
+- `AGENT_EVENTS_HEARTBEAT` 默认 `15s`。注释心跳没有编号，不入库。每条连接独立按页读取，输出持续不可写 5 秒后断开。通过最后处理成功的事件编号补收。
+- `MODEL_COMPLETED` 的 `usage` 属于单次回复，终态的 `usage` 是汇总值。输入或输出量未知时保留空值，可能有其他费用时检查 `unconfirmedCost`。
+- 收到 `TASK_SUCCEEDED`、`TASK_CANCELLED` 或 `TASK_FAILED` 后订阅结束。完整回答从任务详情取得。工具明确失败、等待审批、等待核实或安排重试期间仍可继续订阅。
+
+升级前停止旧调度器并备份。启动脚本新建 `agent_task_policy`、`agent_task_approval` 和 `agent_task_event`，旧任务不补造历史，未启用审批的旧任务沿原策略继续。审批和事件随任务保存，需按任务量规划存储。回滚前先处理所有启用审批的未结束任务，旧版本无法识别其授权约束。
 
 ### 核实结果不明的操作
 
@@ -215,6 +237,6 @@ $env:AGENT_TEST_SANDBOX = 'true'
 
 测试地址仅接受库名以 `mini_agent_harness_test` 开头且不带连接参数的专用 MySQL 地址。未提供符合条件的地址时，以下集成测试会跳过。
 
-- [AgentHttpIT](src/test/java/com/xq/miniagent/AgentHttpIT.java)验证鉴权、排队、取消、重启恢复、故障回滚和人工核实。
+- [AgentHttpIT](src/test/java/com/xq/miniagent/AgentHttpIT.java)验证鉴权、排队、取消、逐次审批、事件回放、重启恢复、故障回滚和人工核实。
 - [TaskMapperIT](src/test/java/com/xq/miniagent/task/mapper/TaskMapperIT.java)验证锁竞争和时间精度。
 - [SessionStoreIT](src/test/java/com/xq/miniagent/session/SessionStoreIT.java)验证会话游标、问答和事务回滚。

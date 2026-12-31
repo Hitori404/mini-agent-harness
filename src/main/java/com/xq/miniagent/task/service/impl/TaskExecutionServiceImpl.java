@@ -8,6 +8,8 @@ import com.xq.miniagent.sandbox.SandboxSettings;
 import com.xq.miniagent.session.SessionStore;
 import com.xq.miniagent.task.TaskRecord;
 import com.xq.miniagent.task.enums.TaskErrorCode;
+import com.xq.miniagent.task.enums.TaskEventType;
+import com.xq.miniagent.task.mapper.TaskEventMapper;
 import com.xq.miniagent.task.mapper.TaskMapper;
 import com.xq.miniagent.task.mapper.TaskStepMapper;
 import com.xq.miniagent.task.service.TaskExecutionService;
@@ -29,11 +31,15 @@ public class TaskExecutionServiceImpl implements TaskExecutionService {
     private final ObjectMapper mapper;
     private final Set<String> activeOwners;
     private final long sandboxDelayMillis;
+    private final TaskEventWriter events;
+    private final TaskEventMapper eventRows;
 
     /** 提取本次启动时允许调度的身份集合，无需在后台携带调用密钥。 */
     public TaskExecutionServiceImpl(TaskMapper tasks, TaskStepMapper steps, TaskQueueService queue,
                                     SessionStore sessions, ObjectMapper mapper, CallerCredentials credentials,
-                                    SandboxSettings sandbox) {
+                                    SandboxSettings sandbox, TaskEventWriter events, TaskEventMapper eventRows) {
+        this.events = events;
+        this.eventRows = eventRows;
         this.tasks = tasks;
         this.steps = steps;
         this.queue = queue;
@@ -63,8 +69,15 @@ public class TaskExecutionServiceImpl implements TaskExecutionService {
             return null;
         }
         String sessionId = tasks.lockEligibleSession(taskId, activeOwners);
-        if (sessionId == null || !queue.isHead(sessionId, taskId) || tasks.claim(taskId) == 0) {
+        if (sessionId == null || !queue.isHead(sessionId, taskId)) {
             return null;
+        }
+        boolean first = eventRows.firstClaim(taskId);
+        if (tasks.claim(taskId) == 0) {
+            return null;
+        }
+        if (first) {
+            events.task(taskId, TaskEventType.TASK_STARTED);
         }
         return tasks.lockTask(taskId);
     }
@@ -92,6 +105,7 @@ public class TaskExecutionServiceImpl implements TaskExecutionService {
         if (tasks.complete(task.taskId(), mapper.writeValueAsString(state.Result(traceId))) != 1) {
             throw new BusinessException(TaskErrorCode.ALREADY_FINISHED);
         }
+        events.terminal(task.taskId(), TaskEventType.TASK_SUCCEEDED, null);
         queue.advance(task);
     }
 
@@ -115,6 +129,7 @@ public class TaskExecutionServiceImpl implements TaskExecutionService {
             throw new BusinessException(TaskErrorCode.MODEL_ATTEMPT_ENDED);
         }
         tasks.saveRejectedUsage(task.taskId(), failure.UnconfirmedCost());
+        events.rejected(task.taskId(), failure);
         if (failure.RejectedByCheckpoint()) {
             failHead(task, "INVALID", "任务参数或技能无效。");
         } else {
@@ -127,6 +142,7 @@ public class TaskExecutionServiceImpl implements TaskExecutionService {
         if (tasks.fail(task.taskId(), kind, reason) == 1) {
             queue.advance(task);
             steps.failRunning(task.taskId());
+            events.terminal(task.taskId(), TaskEventType.TASK_FAILED, null);
         }
     }
 }
