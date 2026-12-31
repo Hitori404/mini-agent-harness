@@ -14,6 +14,7 @@ import com.xq.miniagent.task.mapper.SessionQueueMapper;
 import com.xq.miniagent.task.mapper.TaskMapper;
 import com.xq.miniagent.task.service.TaskQueueService;
 import com.xq.miniagent.tool.SessionDirectory;
+import com.xq.miniagent.workbench.service.ModelService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
@@ -35,16 +36,25 @@ public class TaskQueueServiceImpl implements TaskQueueService {
     private final ApprovalMapper approvals;
     private final TaskEventWriter events;
     private final TaskProgressSettings settings;
+    private final ModelService models;
+
+    /** {@inheritDoc} 旧入口也从代理开启完整事务。 */
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public TaskRecord enqueue(AgentRequest request, String key, String traceId, String caller) {
+        return enqueue(request, key, traceId, caller, null);
+    }
 
     /** {@inheritDoc} 判重必须在锁内进行，重复请求不占用新序号。 */
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public TaskRecord enqueue(AgentRequest request, String key, String traceId, String caller) {
+    public TaskRecord enqueue(AgentRequest request, String key, String traceId, String caller, String confirmation) {
         request.Validate();
         if (key != null && !key.matches("[!-~]{1,128}")) {
             throw new BusinessException(CommonErrorCode.INVALID_ARGUMENT);
         }
         String sessionId = request.sessionId();
+        models.lockForSubmission();
         bindOwner(sessionId, caller);
         queues.ensureRow(sessionId);
         long sequence = queues.lockNextSequence(sessionId);
@@ -57,6 +67,7 @@ public class TaskQueueServiceImpl implements TaskQueueService {
                 return verifyDuplicate(previous, request);
             }
         }
+        models.accept(caller, sessionId, confirmation);
         String taskId = UUID.randomUUID().toString();
         tasks.insert(converter.toPendingTask(taskId, traceId, sessionId, sequence, key,
                 mapper.writeValueAsString(request)));

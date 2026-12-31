@@ -35,23 +35,35 @@ public class TaskServiceImpl implements TaskService {
     /** {@inheritDoc} */
     @Override
     public TaskSubmission submit(AgentRequest request, String key, String traceId, String caller) {
+        return submit(request, key, traceId, caller, null);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public TaskSubmission submit(AgentRequest request, String key, String traceId, String caller, String confirmation) {
         if (key == null) {
             throw new BusinessException(CommonErrorCode.INVALID_ARGUMENT);
         }
-        return new TaskSubmission(accept(request, key, traceId, caller), false);
+        return new TaskSubmission(accept(request, key, traceId, caller, confirmation), false);
     }
 
     /** {@inheritDoc} 由独立的队列服务提交受理事务后再启动等待。 */
     @Override
     public TaskSubmission run(AgentRequest request, String key, String traceId, String caller) {
-        TaskRecord initial = accept(request, key, traceId, caller);
+        return run(request, key, traceId, caller, null);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public TaskSubmission run(AgentRequest request, String key, String traceId, String caller, String confirmation) {
+        TaskRecord initial = accept(request, key, traceId, caller, confirmation);
         TaskRecord current = waiter.await(initial, () -> getOwned(initial.taskId(), caller));
         boolean failedDuringWait = !initial.isTerminal() && "FAILED".equals(current.status());
         return new TaskSubmission(current, failedDuringWait);
     }
 
-    private TaskRecord accept(AgentRequest request, String key, String traceId, String caller) {
-        TaskRecord task = queue.enqueue(request, key, traceId, caller);
+    private TaskRecord accept(AgentRequest request, String key, String traceId, String caller, String confirmation) {
+        TaskRecord task = queue.enqueue(request, key, traceId, caller, confirmation);
         log.info("任务已受理 taskId={} status={}", task.taskId(), task.status());
         return task;
     }

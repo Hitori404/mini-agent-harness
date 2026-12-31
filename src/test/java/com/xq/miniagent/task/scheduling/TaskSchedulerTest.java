@@ -4,7 +4,7 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.AppenderBase;
-import com.xq.miniagent.agent.ReActAgent;
+import com.xq.miniagent.workbench.TaskAgent;
 import com.xq.miniagent.agent.RunState;
 import com.xq.miniagent.sandbox.service.SessionSandboxService;
 import com.xq.miniagent.tool.ExampleRunResourceProvider;
@@ -41,7 +41,7 @@ import static org.mockito.Mockito.when;
 class TaskSchedulerTest {
     private final TaskExecutionService execution = mock(TaskExecutionService.class);
     private final TaskRetryService retry = mock(TaskRetryService.class);
-    private final ReActAgent agent = mock(ReActAgent.class);
+    private final TaskAgent agent = mock(TaskAgent.class);
     private final TaskScheduler scheduler = new TaskScheduler(execution, mock(TaskRecoveryService.class), retry,
             mock(StepJournalService.class), agent, new ObjectMapper(),
             mock(SessionSandboxService.class), mock(ExampleRunResourceProvider.class), mock(ApprovalService.class));

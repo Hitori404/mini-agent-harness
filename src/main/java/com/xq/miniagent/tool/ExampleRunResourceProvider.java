@@ -6,10 +6,14 @@ import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.stream.Stream;
 
 /** 在每次任务内创建独立的工作区和 MCP 客户端。 */
 @Component
@@ -25,6 +29,31 @@ public class ExampleRunResourceProvider implements RunResourceProvider, SessionD
         this.workspaceRoot = workspaceRoot;
         this.mcpUrl = mcpUrl;
         this.objectMapper = objectMapper;
+    }
+
+    /** 仅列出符合实际加载规则的技能名称。没有技能目录时返回空列表，不创建会话或打开 MCP。 */
+    public List<String> listSkills() {
+        Path root = workspaceRoot.toAbsolutePath().normalize().resolve("skills");
+        if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) {
+            return List.of();
+        }
+        try (Stream<Path> entries = Files.list(root)) {
+            Workspace workspace = workspaceFor("skills");
+            return entries.map(path -> path.getFileName().toString())
+                    .filter(name -> isAvailable(workspace, name)).sorted().toList();
+        } catch (IOException failure) {
+            throw new IllegalStateException("无法读取技能目录。", failure);
+        }
+    }
+
+    private boolean isAvailable(Workspace workspace, String name) {
+        try {
+            workspace.readSkill(name);
+            return !name.isBlank();
+        } catch (IllegalArgumentException invalid) {
+            // 不可用的单个技能不能影响其他技能，也不能向浏览器泄露文件名和实际路径。
+            return false;
+        }
     }
 
     /** {@inheritDoc} */

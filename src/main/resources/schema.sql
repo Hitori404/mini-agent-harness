@@ -1,3 +1,31 @@
+-- 单例行是受理和切换的共同锁。重启不能覆盖上次选择，启动配置无需复制密钥。
+CREATE TABLE IF NOT EXISTS agent_model_state (
+    singleton TINYINT PRIMARY KEY,
+    active_id VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    revision BIGINT NOT NULL DEFAULT 0
+) ENGINE=InnoDB;
+
+INSERT INTO agent_model_state (singleton, active_id) VALUES (1, 'startup')
+ON DUPLICATE KEY UPDATE singleton = singleton;
+
+CREATE TABLE IF NOT EXISTS agent_model_profile (
+    profile_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    display_name VARCHAR(80) NOT NULL,
+    endpoint VARCHAR(2048) NOT NULL,
+    model_name VARCHAR(256) NOT NULL,
+    context_tokens INT NOT NULL,
+    encrypted_key TEXT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 存量会话无需回填。仅记录最近受理的目标摘要，不复制凭据、消息或检查点。
+CREATE TABLE IF NOT EXISTS agent_session_view (
+    session_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    title VARCHAR(120),
+    pinned BOOLEAN NOT NULL DEFAULT FALSE,
+    archived BOOLEAN NOT NULL DEFAULT FALSE,
+    endpoint_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS agent_session (
     session_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
     summary MEDIUMTEXT NOT NULL,

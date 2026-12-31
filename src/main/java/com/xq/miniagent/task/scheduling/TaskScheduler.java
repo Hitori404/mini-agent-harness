@@ -1,7 +1,7 @@
 package com.xq.miniagent.task.scheduling;
 
 import com.xq.miniagent.agent.AgentRequest;
-import com.xq.miniagent.agent.ReActAgent;
+import com.xq.miniagent.workbench.TaskAgent;
 import com.xq.miniagent.agent.RunState;
 import com.xq.miniagent.common.logging.TraceContext;
 import com.xq.miniagent.model.RejectedModelReply;
@@ -44,7 +44,7 @@ public class TaskScheduler implements SmartInitializingSingleton {
     private final TaskRecoveryService recovery;
     private final TaskRetryService retry;
     private final StepJournalService journal;
-    private final ReActAgent agent;
+    private final TaskAgent agent;
     private final ObjectMapper mapper;
     private final SessionSandboxService sandboxes;
     private final ExampleRunResourceProvider resources;

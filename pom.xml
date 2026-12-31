@@ -64,6 +64,38 @@
     </dependencies>
     <build>
         <plugins>
+            <!-- 测试阶段仍可只用 JDK。打包时按锁文件构建，静态资源只写入构建目录。 -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <version>3.1.0</version>
+                <executions>
+                    <execution>
+                        <id>package-workbench</id>
+                        <phase>prepare-package</phase>
+                        <goals><goal>run</goal></goals>
+                        <configuration>
+                            <target>
+                                <condition property="npm" value="npm.cmd" else="npm">
+                                    <os family="windows"/>
+                                </condition>
+                                <exec dir="frontend" executable="${npm}" failonerror="true">
+                                    <arg line="ci --no-fund --no-audit"/>
+                                </exec>
+                                <exec dir="frontend" executable="${npm}" failonerror="true">
+                                    <arg line="test"/>
+                                </exec>
+                                <exec dir="frontend" executable="${npm}" failonerror="true">
+                                    <arg line="run build"/>
+                                </exec>
+                                <sync todir="${project.build.outputDirectory}/static">
+                                    <fileset dir="frontend/dist"/>
+                                </sync>
+                            </target>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <!-- 保留 test 和 package 阶段的原有验证入口，专用 MySQL 用例继续由测试环境变量启用。 -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
