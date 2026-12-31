@@ -63,7 +63,7 @@ public class TaskRetryServiceImpl implements TaskRetryService {
         ToolIdentity identity = state.CurrentIdentity();
         StepAttempt attempt = StepAttempt.of(state);
         String status = steps.lockStatus(attempt);
-        if ("RUNNING".equals(status) && identity != null && identity.CanRetry()) {
+        if ("RUNNING".equals(status) && identity != null && identity.CanRetry() && !tasks.hasStop(task.taskId())) {
             closeAttempt(task, state, false, interruptedAt);
             return;
         }

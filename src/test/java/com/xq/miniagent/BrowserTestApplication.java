@@ -23,8 +23,10 @@ public final class BrowserTestApplication {
             throw new IllegalArgumentException("必须指定本机浏览器专用测试库。");
         }
         SpringApplication application = new SpringApplication(MiniAgentHarnessApplication.class);
-        application.addInitializers(context -> ((GenericApplicationContext) context).registerBean(
-                "browserSandbox", SandboxGateway.class, TestSandboxGateway::new, bean -> bean.setPrimary(true)));
+        if (!"true".equals(System.getenv("AGENT_TEST_SANDBOX"))) {
+            application.addInitializers(context -> ((GenericApplicationContext) context).registerBean(
+                    "browserSandbox", SandboxGateway.class, TestSandboxGateway::new, bean -> bean.setPrimary(true)));
+        }
         try (ConfigurableApplicationContext context = application.run("--server.port=0", "--server.address=127.0.0.1",
                 "--spring.datasource.url=" + database, "--agent.scan-ms=80", "--agent.approval.enabled=true",
                 "--agent.events.heartbeat=1s", "--agent.retry-delay-ms=1800")) {

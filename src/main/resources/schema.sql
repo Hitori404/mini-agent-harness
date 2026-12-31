@@ -181,3 +181,84 @@ CREATE TABLE IF NOT EXISTS agent_task_event (
     PRIMARY KEY (task_id, event_id),
     FOREIGN KEY (task_id) REFERENCES agent_task(task_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 旧配置无扩展记录，继续使用原模型协议。停止意图与部分正文不写入成功问答。
+CREATE TABLE IF NOT EXISTS agent_model_capability (
+    profile_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    streaming BOOLEAN NOT NULL,
+    tools BOOLEAN NOT NULL,
+    images BOOLEAN NOT NULL,
+    files BOOLEAN NOT NULL,
+    FOREIGN KEY (profile_id) REFERENCES agent_model_profile(profile_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS agent_task_stop (
+    task_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    requested_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    partial_reply MEDIUMTEXT,
+    FOREIGN KEY (task_id) REFERENCES agent_task(task_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 服务标识永久不复用，修改配置时换版。任务只携带当时选择的版本号。
+CREATE TABLE IF NOT EXISTS agent_connector (
+    id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    revision CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,
+    display_name VARCHAR(80) NOT NULL,
+    kind VARCHAR(16) NOT NULL,
+    endpoint VARCHAR(2048) NOT NULL,
+    encrypted_key TEXT,
+    timeout_ms INT NOT NULL,
+    allowed_names JSON NOT NULL,
+    enabled BOOLEAN NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 不可变版本从暂存到归属只允许单向转换。文件名只用于展示，从不拼接到宿主路径。
+CREATE TABLE IF NOT EXISTS agent_file_version (
+    version_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    owner_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    session_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin,
+    display_name VARCHAR(180) NOT NULL,
+    size_bytes INT NOT NULL,
+    digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    expired BOOLEAN NOT NULL DEFAULT FALSE,
+    INDEX version_owner (owner_id, session_id, created_at),
+    INDEX version_cleanup (session_id, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS agent_task_file (
+    task_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    version_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    purpose VARCHAR(8) NOT NULL,
+    position_no INT NOT NULL,
+    PRIMARY KEY (task_id, version_id),
+    UNIQUE KEY task_file_position (task_id, purpose, position_no),
+    FOREIGN KEY (task_id) REFERENCES agent_task(task_id) ON DELETE CASCADE,
+    FOREIGN KEY (version_id) REFERENCES agent_file_version(version_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 发布回执和任务输出引用一起提交，重启时按操作与尝试查找，禁止重跑已发布分析。
+CREATE TABLE IF NOT EXISTS agent_publication (
+    task_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    operation_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    attempt_no INT NOT NULL,
+    receipt TEXT NOT NULL,
+    PRIMARY KEY (task_id, operation_id, attempt_no),
+    FOREIGN KEY (task_id) REFERENCES agent_task(task_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS agent_preference (
+    id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    owner_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    keyword VARCHAR(80) NOT NULL,
+    content VARCHAR(500) NOT NULL,
+    enabled BOOLEAN NOT NULL,
+    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    INDEX preference_owner(owner_id, enabled, updated_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS agent_task_plan (
+    task_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+    items JSON NOT NULL,
+    FOREIGN KEY (task_id) REFERENCES agent_task(task_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

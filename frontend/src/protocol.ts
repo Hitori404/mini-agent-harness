@@ -33,14 +33,24 @@ export interface Task extends Usage {
   phase: string
   retryCount: number
   reply?: string
+  partialReply?: string
+  stopRequested?: boolean
   error?: string
   approvalId?: string
   approvalDeadline?: string
 }
+export interface Attachment {
+  id: string
+  name: string
+  size: number
+  task?: string
+}
 export interface Message {
+  options?: MessageOptions
   message: string
   skill?: string
   task: Task
+  activity?: { note?: string; tool?: string; status: string; durationMs?: number }[]
   risky: boolean
   cancellable: boolean
 }
@@ -101,6 +111,10 @@ export interface Profile {
   model: string
   contextTokens: number
   configured: boolean
+  streaming: boolean
+  tools: boolean
+  images: boolean
+  files: boolean
 }
 export interface Settings {
   busy: boolean
@@ -112,9 +126,37 @@ export interface Destination {
   url?: string
   confirmation?: string
 }
+export interface Connector {
+  id?: string
+  revision: string
+  name: string
+  kind: 'MCP' | 'EXA' | 'BROWSER'
+  enabled: boolean
+  endpoint?: string
+  allowed?: string[]
+  timeoutMs?: number
+  configured?: boolean
+}
+export interface MessageOptions {
+  modelRevision?: number
+  budget: 'QUICK' | 'STANDARD' | 'COMPLEX'
+  services: string[]
+  files: string[]
+  python: boolean
+  memory: boolean
+}
+export function defaults(): MessageOptions {
+  return { budget: 'STANDARD', services: [], files: [], python: false, memory: false }
+}
 export type Send = {
   key: string
-  body: { sessionId: string; message: string; skill?: string; modelConfirmation?: string }
+  body: {
+    sessionId: string
+    message: string
+    skill?: string
+    modelConfirmation?: string
+    options?: MessageOptions
+  }
 }
 
 export function submission(sessionId: string, message: string, skill?: string): Send {
@@ -123,7 +165,9 @@ export function submission(sessionId: string, message: string, skill?: string): 
 export function terminal(status: string) {
   return ['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(status)
 }
-export function statusText(task: { status: string; retryCount?: number }) {
+export function statusText(task: { status: string; retryCount?: number; stopRequested?: boolean }) {
+  if (task.stopRequested && task.status !== 'UNKNOWN')
+    return task.status === 'CANCELLED' ? '已停止' : '正在停止'
   if (task.status === 'PENDING' && task.retryCount) return '等待重试'
   const labels: Record<string, string> = {
     PENDING: '排队中',

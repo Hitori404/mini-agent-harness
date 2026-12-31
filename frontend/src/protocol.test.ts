@@ -46,3 +46,39 @@ describe('不可信回答', () => {
     expect(doc.querySelector('pre code .hljs-keyword')).toBeTruthy()
   })
 })
+
+describe('独立答复流', () => {
+  const stream = (items: [string, number, string][]) =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const [type, seq, text] of items) {
+          const wire =
+            'event: ' +
+            type +
+            '\ndata: ' +
+            JSON.stringify({ taskId: 'id', step: 1, attempt: 1, seq, text }) +
+            '\n\n'
+          for (const b of new TextEncoder().encode(wire)) controller.enqueue(Uint8Array.of(b))
+        }
+        controller.close()
+      },
+    })
+  it('按完整字符替换并追加，重复序号丢弃，跳号触发重新订阅', async () => {
+    const { answers } = await import('./preview')
+    const result: string[] = []
+    const run = async () => {
+      for await (const frame of answers(
+        stream([
+          ['snapshot', 0, '首段'],
+          ['delta', 1, '😊'],
+          ['delta', 1, '重复'],
+          ['delta', 3, '跳号'],
+        ]),
+        'id',
+      ))
+        result.push(frame.text)
+    }
+    await expect(run()).rejects.toThrow()
+    expect(result).toEqual(['首段', '首段😊'])
+  })
+})

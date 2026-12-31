@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.miniagent.workbench.mapper.VersionMapper">
+    <sql id="columns">
+        f.version_id AS id, f.display_name AS name, f.size_bytes AS size, f.digest, f.session_id AS session
+    </sql>
+    <insert id="insert">
+        INSERT INTO agent_file_version(version_id, owner_id, display_name, size_bytes, digest, session_id)
+        VALUES(#{file.id}, #{caller}, #{file.name}, #{file.size}, #{file.digest}, #{file.session})
+    </insert>
+    <select id="lock" resultType="com.xq.miniagent.workbench.mapper.VersionMapper$Version">
+        SELECT <include refid="columns"/> FROM agent_file_version f
+        WHERE f.owner_id = #{caller} AND NOT f.expired
+          AND (f.session_id IS NOT NULL OR f.created_at > CURRENT_TIMESTAMP(6) - INTERVAL 24 HOUR)
+          AND f.version_id IN
+          <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+        ORDER BY f.version_id FOR UPDATE
+    </select>
+    <update id="bind">
+        UPDATE agent_file_version SET session_id = #{session}
+        WHERE version_id = #{id} AND session_id IS NULL AND NOT expired
+    </update>
+    <insert id="link">
+        INSERT INTO agent_task_file(task_id, version_id, purpose, position_no)
+        VALUES(#{task}, #{id}, #{purpose}, #{position})
+    </insert>
+    <select id="inputs" resultType="com.xq.miniagent.workbench.mapper.VersionMapper$Version">
+        SELECT <include refid="columns"/> FROM agent_file_version f
+        JOIN agent_task_file a ON f.version_id = a.version_id
+        JOIN agent_task t ON t.task_id = a.task_id AND t.session_id = f.session_id
+        JOIN agent_session_owner o ON o.session_id = t.session_id AND o.owner_id = f.owner_id
+        WHERE a.task_id = #{task} AND a.purpose = 'INPUT' AND NOT f.expired ORDER BY a.position_no
+    </select>
+    <select id="files" resultType="com.xq.miniagent.workbench.mapper.VersionMapper$Version">
+        SELECT <include refid="columns"/> FROM agent_file_version f
+        JOIN agent_session_owner o ON o.session_id = f.session_id AND o.owner_id = f.owner_id
+        WHERE f.owner_id = #{caller} AND f.session_id = #{session} AND NOT f.expired ORDER BY f.created_at DESC
+    </select>
+    <select id="outputs" resultType="com.xq.miniagent.workbench.mapper.VersionMapper$Published">
+        SELECT a.task_id AS task, a.version_id AS id FROM agent_task_file a
+        JOIN agent_file_version f ON f.version_id = a.version_id
+        WHERE f.session_id = #{session} AND f.owner_id = #{caller} AND a.purpose = 'OUTPUT'
+    </select>
+    <insert id="publish">
+        INSERT INTO agent_publication(task_id, operation_id, attempt_no, receipt)
+        VALUES(#{context.taskId}, #{context.operationId}, #{context.attempt}, #{receipt})
+    </insert>
+    <select id="receipt" resultType="string">
+        SELECT receipt FROM agent_publication
+        WHERE task_id = #{taskId} AND operation_id = #{operationId} AND attempt_no = #{attempt}
+    </select>
+    <select id="due" resultType="string">
+        SELECT version_id FROM agent_file_version WHERE session_id IS NULL
+          AND created_at &lt;= CURRENT_TIMESTAMP(6) - INTERVAL 24 HOUR ORDER BY created_at LIMIT 100
+    </select>
+    <update id="expire">
+        UPDATE agent_file_version SET expired = TRUE WHERE version_id = #{id}
+          AND session_id IS NULL AND created_at &lt;= CURRENT_TIMESTAMP(6) - INTERVAL 24 HOUR
+    </update>
+    <delete id="remove">
+        DELETE FROM agent_file_version WHERE version_id = #{id} AND expired AND session_id IS NULL
+    </delete>
+</mapper>

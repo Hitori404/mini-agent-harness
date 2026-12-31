@@ -44,7 +44,8 @@ class TaskSchedulerTest {
     private final TaskAgent agent = mock(TaskAgent.class);
     private final TaskScheduler scheduler = new TaskScheduler(execution, mock(TaskRecoveryService.class), retry,
             mock(StepJournalService.class), agent, new ObjectMapper(),
-            mock(SessionSandboxService.class), mock(ExampleRunResourceProvider.class), mock(ApprovalService.class));
+            mock(SessionSandboxService.class), mock(ExampleRunResourceProvider.class), mock(ApprovalService.class),
+            mock(com.xq.miniagent.task.AnswerHub.class));
 
     @Test
     @DisplayName("提交故障只暂停任务，日志保留受理编号和任务编号且不泄露底层消息")

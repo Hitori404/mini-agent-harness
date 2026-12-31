@@ -27,6 +27,9 @@ public interface ModelMapper {
     /** 保存由服务端生成编号的配置或更新已核实的原配置。 */
     int save(Stored profile);
 
+    /** 与模型配置同一事务保存能力，缺少能力记录的旧配置仍使用整包。 */
+    int saveCapabilities(Stored profile);
+
     /** 在排他锁下更新生效配置并递增版本，返回更新行数。 */
     int activate(@Param("id") String id);
 
@@ -35,6 +38,11 @@ public interface ModelMapper {
     }
 
     /** 数据库内部投影，包含配置编号、显示名、地址、模型名、Token 容量和认证加密后的密钥。 */
-    record Stored(String id, String name, String url, String model, int contextTokens, String encryptedKey) {
+    record Stored(String id, String name, String url, String model, int contextTokens, String encryptedKey,
+                  boolean streaming, boolean tools, boolean images, boolean files) {
+        /** 兼容无扩展能力的旧配置。 */
+        public Stored(String id, String name, String url, String model, int contextTokens, String encryptedKey) {
+            this(id, name, url, model, contextTokens, encryptedKey, false, true, false, false);
+        }
     }
 }

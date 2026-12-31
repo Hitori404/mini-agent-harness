@@ -80,19 +80,21 @@ public class ConversationServiceImpl implements ConversationService {
             List<String> ids = records.stream().limit(PAGE_SIZE).map(TaskRecord::taskId).toList();
             Map<String, Flags> flags = conversations.flags(ids).stream()
                     .collect(Collectors.toMap(Flags::taskId, Function.identity()));
+            Map<String, List<WorkspaceVO.Activity>> activity = conversations.activity(ids).stream()
+                    .collect(Collectors.groupingBy(WorkspaceVO.Activity::taskId));
             for (TaskRecord task : records.subList(0, ids.size())) {
-                messages.add(message(task, flags.get(task.taskId())));
+                messages.add(message(task, flags.get(task.taskId()), activity.getOrDefault(task.taskId(), List.of())));
             }
         }
         return new Conversation(detail.summary(), detail.longMemory(), messages, records.size() > PAGE_SIZE);
     }
 
-    private Message message(TaskRecord task, Flags flags) {
+    private Message message(TaskRecord task, Flags flags, List<WorkspaceVO.Activity> activity) {
         AgentRequest request = json.readValue(task.requestJson(), AgentRequest.class);
         boolean cancellable = "WAITING_APPROVAL".equals(task.status())
                 || ("PENDING".equals(task.status()) && !flags.started());
         return new Message(request.message(), request.skill(), converter.toVO(task, TraceContext.traceId()),
-                flags.risky(), cancellable);
+                flags.risky(), cancellable, activity, request.options());
     }
 
     /** {@inheritDoc} 与受理使用同一归属行互斥。任务只能从非终态走向终态，无需锁定执行中的任务。 */

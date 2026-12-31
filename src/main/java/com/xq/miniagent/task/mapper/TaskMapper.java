@@ -55,6 +55,18 @@ public interface TaskMapper extends BaseMapper<TaskEntity> {
     /** 仅允许取消从未领取过的排队任务，已领取或已结束时返回 0。 */
     int cancel(@Param("taskId") String taskId);
 
+    /** 随任务锁写入唯一停止意图。 */
+    int requestStop(@Param("taskId") String taskId, @Param("partial") String partial);
+
+    /** 存在已派发但没有回执的工具时不直接交接队首。 */
+    boolean runningTool(String taskId);
+
+    /** 仅在队列锁和任务锁内调用，终态不可覆盖。 */
+    int finishStop(String taskId);
+
+    /** 队列和任务加锁后读取最新停止意图，避免重复读快照遗漏并发停止。 */
+    boolean hasStop(String taskId);
+
     /** 汇总已登记步骤的用量，保留此前的未知费用标记，不保存被拒收的模型回复。 */
     int saveRejectedUsage(@Param("taskId") String taskId, @Param("unconfirmedCost") boolean unconfirmedCost);
 

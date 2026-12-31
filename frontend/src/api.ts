@@ -42,10 +42,15 @@ export function client(credential: string, expired: () => void) {
       )
     return path.startsWith('workbench') ? payload.data : payload
   }
-  async function stream(id: string, after: number, stop: AbortSignal) {
+  async function stream(
+    id: string,
+    after: number,
+    stop: AbortSignal,
+    channel: 'stream' | 'events' = 'events',
+  ) {
     const headers = new Headers({ 'X-API-Key': credential, Accept: 'text/event-stream' })
     if (after) headers.set('Last-Event-ID', String(after))
-    const response = await fetch('/agent/tasks/' + encodeURIComponent(id) + '/events', {
+    const response = await fetch('/agent/tasks/' + encodeURIComponent(id) + '/' + channel, {
       headers,
       signal: AbortSignal.any([stop, signal]),
       cache: 'no-store',
@@ -56,7 +61,50 @@ export function client(credential: string, expired: () => void) {
     if (!response.ok || !response.body) throw new ApiError(response.status, '进度连接中断')
     return response.body
   }
-  return { request, stream, signal, close: () => lifetime.abort() }
+  async function download(path: string, name: string, body?: object) {
+    const response = await fetch('/agent/' + path, {
+      method: body ? 'POST' : 'GET',
+      headers: { 'X-API-Key': credential, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      redirect: 'error',
+      cache: 'no-store',
+      signal,
+    })
+    if (response.status === 401) expired()
+    if (!response.ok) throw new ApiError(response.status, '下载失败')
+    const blob = await response.blob()
+    alive()
+    const link = document.createElement('a')
+    link.href = URL.createObjectURL(blob)
+    link.download = name
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+  }
+  function upload(file: File, stop: AbortSignal, progress: (value: number) => void) {
+    const cancel = AbortSignal.any([signal, stop])
+    return new Promise<import('./protocol').Attachment>((resolve, reject) => {
+      cancel.throwIfAborted()
+      const xhr = new XMLHttpRequest()
+      xhr.open('POST', '/agent/workbench/attachments')
+      xhr.setRequestHeader('X-API-Key', credential)
+      xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name))
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream')
+      xhr.responseType = 'json'
+      xhr.timeout = 120000
+      const abort = () => xhr.abort()
+      cancel.addEventListener('abort', abort, { once: true })
+      xhr.onloadend = () => cancel.removeEventListener('abort', abort)
+      xhr.upload.onprogress = (e) => progress(e.total ? Math.round((100 * e.loaded) / e.total) : 0)
+      xhr.onerror = xhr.ontimeout = xhr.onabort = () => reject(new Error('上传中断'))
+      xhr.onload = () => {
+        if (xhr.status === 401) expired()
+        if (xhr.status === 201 && xhr.response?.data && !cancel.aborted) resolve(xhr.response.data)
+        else reject(new ApiError(xhr.status, xhr.response?.message || '上传失败'))
+      }
+      xhr.send(file)
+    })
+  }
+  return { request, stream, download, upload, signal, close: () => lifetime.abort() }
 }
 export type Client = ReturnType<typeof client>
 export function explain(error: unknown) {

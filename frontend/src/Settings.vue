@@ -2,6 +2,7 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import { X, Moon, Sun, Plus, KeyRound, Unplug, SlidersHorizontal, Pencil, Cpu } from '@lucide/vue'
 import { type Client, explain } from './api'
+import Connectors from './Connectors.vue'
 import type { Workspace, Settings, Profile, Session } from './protocol'
 const props = defineProps<{ api?: Client; info?: Workspace; dark: boolean; sessions: Session[] }>()
 const emit = defineEmits<{ close: []; clear: []; theme: []; key: []; open: [string] }>()
@@ -34,7 +35,18 @@ function edit(profile?: Profile) {
   error.value = secret.value = ''
   data.value = profile
     ? { ...profile }
-    : { id: '', name: '', url: '', model: '', contextTokens: 8192, configured: false }
+    : {
+        id: '',
+        name: '',
+        url: '',
+        model: '',
+        contextTokens: 8192,
+        configured: false,
+        streaming: true,
+        tools: true,
+        images: false,
+        files: false,
+      }
 }
 async function save(activate?: string) {
   if (saving.value || !props.api || settings.value?.busy) return
@@ -49,6 +61,10 @@ async function save(activate?: string) {
         url,
         model,
         contextTokens,
+        streaming: data.value.streaming,
+        tools: data.value.tools,
+        images: data.value.images,
+        files: data.value.files,
         apiKey: secret.value,
       })
     }
@@ -91,6 +107,7 @@ onUnmounted(() => {
         <button v-if="api" @click="emit('clear')"><Unplug />清除密钥并退出</button>
         <button v-else @click="emit('key')"><KeyRound />填写个人密钥</button>
       </div>
+      <Connectors v-if="api && info?.manageModels" :api="api" />
       <template v-if="settings">
         <header>
           <Cpu />模型配置<button
@@ -170,6 +187,14 @@ onUnmounted(() => {
               type="password"
               :placeholder="data.id ? '服务地址未变时留空保留原密钥' : '请填写此地址的独立密钥'"
           /></label>
+          <div class="row">
+            <label
+              ><input type="checkbox" v-model="data.streaming" :disabled="settings.busy" />流式答复</label
+            >
+            <label><input type="checkbox" v-model="data.tools" :disabled="settings.busy" />工具调用</label>
+            <label><input type="checkbox" v-model="data.images" :disabled="settings.busy" />图片</label>
+            <label><input type="checkbox" v-model="data.files" :disabled="settings.busy" />文件</label>
+          </div>
           <footer>
             <button @click="cancelEdit">返回</button>
             <button

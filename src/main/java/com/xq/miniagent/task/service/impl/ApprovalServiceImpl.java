@@ -22,6 +22,7 @@ import com.xq.miniagent.task.vo.ApprovalVO;
 import com.xq.miniagent.tool.ToolFailure;
 import com.xq.miniagent.tool.ToolIdentity;
 import com.xq.miniagent.tool.ToolRegistry;
+import com.xq.miniagent.workbench.service.ConnectorService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -37,10 +38,11 @@ public class ApprovalServiceImpl implements ApprovalService {
     private static final String WAITING = "WAITING_APPROVAL";
     private static final String UNSAFE = "操作无法安全预览或执行权限已失效。";
     private static final String TIMEOUT = "工具审批已超时。";
-    private static final Set<String> EXEMPT = Set.of("current_time", "read_file");
+    private static final Set<String> EXEMPT = Set.of("current_time", "read_file", "list_files", "search_files");
 
     private final TaskMapper tasks;
     private final ApprovalMapper approvals;
+    private final ConnectorService connectors;
     private final SessionOwnerMapper owners;
     private final CallerCredentials credentials;
     private final TaskQueueService queue;
@@ -100,10 +102,15 @@ public class ApprovalServiceImpl implements ApprovalService {
         ApprovalEntity prior = approvals.latest(task.taskId());
         if (prior != null && "APPROVED".equals(prior.getApprovalStatus())
                 && prior.getStepNo() == state.step() && prior.getAttemptNo() == state.attempt()) {
+            if (!approvals.valid(prior.getApprovalId())) {
+                requireOne(approvals.invalidate(prior.getApprovalId(), TIMEOUT));
+                transition(task, "FAILED", TIMEOUT);
+                return false;
+            }
             if (preview != null && prior.getOwnerId().equals(task.submittedBy())
                     && prior.getFingerprint().equals(preview.fingerprint())) {
                 if (preview.view().path() != null) {
-                    tools.guardWrite(preview.view().original());
+                    tools.guardWrite(state.Call().name(), preview.view().original());
                 }
                 journal.save(state);
                 return true;
@@ -194,6 +201,11 @@ public class ApprovalServiceImpl implements ApprovalService {
             }
             String decision = request == null ? null : request.decision().name();
             boolean approve = "APPROVE".equals(decision);
+            if (approve && revoked(current)) {
+                requireOne(approvals.invalidate(id, UNSAFE));
+                transition(current, "FAILED", UNSAFE);
+                return null;
+            }
             String status = approve ? "APPROVED" : "REJECTED";
             if (request == null) {
                 status = "CANCELLED";
@@ -251,6 +263,16 @@ public class ApprovalServiceImpl implements ApprovalService {
         if (approvals.settle(task.approvalId(), "EXPIRED", null, null, TIMEOUT) == 1) {
             transition(task, "FAILED", TIMEOUT);
         }
+    }
+
+    /** 版本随改址、停用或白名单调整失效。旧协议没有按消息授权，沿用原有派发检查。 */
+    private boolean revoked(TaskRecord task) {
+        RunState state = journal.load(task.taskId());
+        if (state == null || state.request().options() == null || state.phase() != RunState.Phase.EXECUTE_TOOL) {
+            return false;
+        }
+        ToolIdentity identity = state.CurrentIdentity();
+        return identity != null && identity.serviceId() != null && !connectors.allowed(identity.serviceId());
     }
 
     private boolean lockOwner(TaskRecord task) {

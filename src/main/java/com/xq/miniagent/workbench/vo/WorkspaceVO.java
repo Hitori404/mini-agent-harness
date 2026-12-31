@@ -1,5 +1,6 @@
 package com.xq.miniagent.workbench.vo;
 
+import com.xq.miniagent.agent.MessageOptions;
 import com.xq.miniagent.task.vo.TaskVO;
 
 import java.time.LocalDateTime;
@@ -20,8 +21,13 @@ public record WorkspaceVO(String caller, boolean manageModels, List<String> skil
     public record Hit(String sessionId, String taskId, String excerpt) {
     }
 
+    /** 模型前言或工具的安全摘要，耗时为毫秒，未完成时为空。 */
+    public record Activity(String taskId, String note, String tool, String status, Long durationMs) {
+    }
+
     /** 原提问和可选技能与任务一一对应。risky 标记可能产生外部影响，cancellable 仅供展示。 */
-    public record Message(String message, String skill, TaskVO task, boolean risky, boolean cancellable) {
+    public record Message(String message, String skill, TaskVO task, boolean risky, boolean cancellable,
+                          List<Activity> activity, MessageOptions options) {
     }
 
     /** 按受理序号分页，summary 和 longMemory 只反映已提交的记忆，hasMore 表示尚有后页。 */
@@ -32,8 +38,9 @@ public record WorkspaceVO(String caller, boolean manageModels, List<String> skil
     public record Settings(String activeId, boolean busy, List<Profile> profiles) {
     }
 
-    /** 配置标识、显示名、服务地址、模型标识、输入 Token 容量和密钥是否已配置。 */
-    public record Profile(String id, String name, String url, String model, int contextTokens, boolean configured) {
+    /** 配置标识、显示名、服务地址、模型标识、输入 Token 容量、是否配置密钥以及流式、工具、图片和文件能力。 */
+    public record Profile(String id, String name, String url, String model, int contextTokens, boolean configured,
+                          boolean streaming, boolean tools, boolean images, boolean files) {
     }
 
     /** 仅需要确认时提供目标地址与绑定当前会话、调用者和服务版本的确认值。 */

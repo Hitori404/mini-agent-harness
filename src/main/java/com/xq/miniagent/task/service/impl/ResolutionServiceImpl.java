@@ -40,6 +40,10 @@ public class ResolutionServiceImpl implements ResolutionService {
         if (!"UNKNOWN".equals(task.status()) || !queue.isHead(task.sessionId(), taskId)) {
             throw new BusinessException(TaskErrorCode.NO_RESOLUTION_REQUIRED);
         }
+        boolean stopped = tasks.hasStop(taskId);
+        if (stopped && resolution.decision() == ResolutionDTO.Decision.RETRY) {
+            throw new BusinessException(TaskErrorCode.NO_RESOLUTION_REQUIRED);
+        }
         resolution.validate();
         codec.checkContent(resolution.reason());
         RunState before = journal.load(taskId);
@@ -50,7 +54,11 @@ public class ResolutionServiceImpl implements ResolutionService {
         int changed = steps.resolve(StepAttempt.of(before), resolution.decision().name(), resolution.reason(),
                 outcome.resultJson(), outcome.stepStatus());
         boolean terminate = resolution.decision() == ResolutionDTO.Decision.TERMINATE;
-        if (changed != 1 || tasks.applyResolution(taskUpdate(taskId, outcome.state(), terminate)) != 1) {
+        TaskResolutionUpdate update = stopped
+                ? new TaskResolutionUpdate(taskId, "CANCELLED", outcome.state().phase().name(),
+                        terminate ? null : codec.encode(outcome.state()), null, null)
+                : taskUpdate(taskId, outcome.state(), terminate);
+        if (changed != 1 || tasks.applyResolution(update) != 1) {
             throw new BusinessException(TaskErrorCode.ALREADY_RESOLVED);
         }
         events.resolution(before, switch (resolution.decision()) {
@@ -58,8 +66,8 @@ public class ResolutionServiceImpl implements ResolutionService {
             case RETRY -> "管理员已允许安全重试";
             case TERMINATE -> "管理员已终止任务";
         });
-        if (terminate) {
-            events.terminal(taskId, TaskEventType.TASK_FAILED, null);
+        if (terminate || stopped) {
+            events.terminal(taskId, stopped ? TaskEventType.TASK_CANCELLED : TaskEventType.TASK_FAILED, null);
             queue.advance(task);
         }
         return queue.getTask(taskId);

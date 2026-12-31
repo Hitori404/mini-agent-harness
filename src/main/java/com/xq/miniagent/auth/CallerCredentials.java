@@ -99,6 +99,11 @@ public final class CallerCredentials {
     }
 
     /** 用 mapper 编码 secret，检查 text 中的原文、普通 JSON 字段和嵌套的工具参数。 */
+    /** 构造不向调用者暴露凭据的增量检查器。 */
+    public VisibleText visibleText(ObjectMapper mapper, Iterable<String> secrets) {
+        return new VisibleText(callers.values(), secrets, mapper);
+    }
+
     private void checkSecret(String text, String secret, ObjectMapper mapper) {
         String value = secret;
         // 工具参数先序列化成字符串，再随整个检查点序列化一次。

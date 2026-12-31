@@ -2,6 +2,8 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ApiError, type Client, explain } from './api'
 import {
   submission,
+  defaults,
+  type Connector,
   type Conversation,
   type Destination,
   type Hit,
@@ -21,6 +23,20 @@ export function useDesk(api?: Client) {
     query = ref(''),
     results = ref<Hit[]>([]),
     archive = ref(false)
+  const choices = ref(defaults())
+  const services = ref<Connector[]>([])
+  async function loadServices() {
+    if (!api) return
+    try {
+      services.value = await api.request<Connector[]>('workbench/connectors')
+      if (choices.value.services.some((id) => !services.value.some((item) => item.revision === id))) {
+        choices.value.services = []
+        error.value = '服务配置已变更，请重新选择。'
+      }
+    } catch (e) {
+      error.value = explain(e)
+    }
+  }
   const draft = ref(''),
     skill = ref(''),
     sending = ref(false),
@@ -42,6 +58,7 @@ export function useDesk(api?: Client) {
     const rows = await api.request<Session[]>(root)
     if (version === listVersion) sessions.value = rows
   }
+  let sentWithFiles = ''
   async function refresh(id = current.value, locate?: string, scroll = false) {
     if (!api || !id) return
     const version = ++revision
@@ -55,6 +72,21 @@ export function useDesk(api?: Client) {
         rows.push(...page.messages)
       } while (page.hasMore)
       messages.value = rows
+      const sent = sentWithFiles && rows.find((row) => row.task.taskId === sentWithFiles)
+      if (sent && ['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(sent.task.status)) {
+        sentWithFiles = ''
+        if (
+          sent.task.status === 'FAILED' &&
+          sent.options?.files.length &&
+          /模型服务拒收附件|模型输入容量不足/.test(sent.task.error || '') &&
+          !draft.value &&
+          !choices.value.files.length
+        ) {
+          draft.value = sent.message
+          skill.value = sent.skill || ''
+          choices.value = { ...defaults(), files: [...sent.options.files], budget: sent.options.budget }
+        }
+      }
       memory.value = page.longMemory
       summary.value = page.summary
       selected.value =
@@ -77,6 +109,8 @@ export function useDesk(api?: Client) {
     }
   }
   function reset(id = '') {
+    sentWithFiles = ''
+    choices.value = defaults()
     revision++
     current.value = id
     selected.value = ''
@@ -142,6 +176,10 @@ export function useDesk(api?: Client) {
           text,
           repeat ? repeat.skill : skill.value || undefined,
         )
+    if (!recover) {
+      const selected = repeat ? defaults() : choices.value
+      attempt.body.options = { ...selected, services: [...selected.services], files: [...selected.files] }
+    }
     try {
       if (!recover && current.value) {
         if (repeat) {
@@ -176,7 +214,9 @@ export function useDesk(api?: Client) {
       if (!repeat && draft.value === text) {
         draft.value = ''
         skill.value = ''
+        choices.value = defaults()
       }
+      sentWithFiles = attempt.body.options?.files.length ? task.taskId : ''
       selected.value = task.taskId
       await Promise.all([list(), refresh(task.sessionId, task.taskId, true)])
     } catch (e) {
@@ -213,7 +253,10 @@ export function useDesk(api?: Client) {
     }
   }
   onMounted(() => {
-    if (api) void poll()
+    if (api) {
+      void poll()
+      void loadServices()
+    }
   })
   onUnmounted(() => {
     clearTimeout(timer)
@@ -232,6 +275,9 @@ export function useDesk(api?: Client) {
     archive,
     draft,
     skill,
+    services,
+    choices,
+    loadServices,
     sending,
     lost,
     error,

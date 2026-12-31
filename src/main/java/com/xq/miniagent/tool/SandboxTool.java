@@ -45,9 +45,11 @@ record SandboxTool(LocalTool original, Workspace workspace, SandboxLease lease, 
                 String text = workspace.readFile(args.get("path").stringValue());
                 yield requireSame(text, lease.read(text));
             }
-            case "write_file" -> {
+            case "list_files", "search_files" -> original.executeValidated(args);
+            case "edit_file", "write_file" -> {
                 String path = args.get("path").stringValue();
-                String content = args.get("content").stringValue();
+                String content = "edit_file".equals(Definition().name())
+                        ? original.executeValidated(args) : args.get("content").stringValue();
                 workspace.validateWrite(path, content);
                 String result = requireSame(content, lease.write(content));
                 yield workspace.publish(path, result, replace -> lease.commit(context, argumentsJson, () -> {

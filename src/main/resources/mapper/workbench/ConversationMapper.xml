@@ -27,7 +27,8 @@
         WITH searchable AS (
             SELECT t.session_id, t.task_id, t.updated_at, t.sequence_no,
                    COALESCE(v.title, LEFT(TRIM(t.request_json->>'$.message'), 48)) AS title,
-                   t.request_json->>'$.message' AS question, t.result_json->>'$.reply' AS answer
+                   t.request_json->>'$.message' AS question, COALESCE(t.result_json->>'$.reply', (SELECT partial_reply FROM agent_task_stop st
+                WHERE st.task_id = t.task_id AND t.status = 'CANCELLED')) AS answer
             <include refid="visible"/>
         ), hits AS (
             SELECT session_id, NULL AS task_id, title AS content, updated_at FROM searchable WHERE sequence_no = 1
@@ -58,6 +59,17 @@
     </select>
 
     <!-- 旧任务可能没有事件。只公开风险位，工具参数和检查点不参与响应。 -->
+    <select id="activity" resultType="com.xq.miniagent.workbench.vo.WorkspaceVO$Activity">
+        SELECT task_id,
+               IF(step_type = 'MODEL', NULLIF(result_json->>'$.message.content', 'null'), NULL),
+               IF(step_type = 'TOOL', request_json->>'$.name', NULL), status,
+               TIMESTAMPDIFF(MICROSECOND, started_at, finished_at) DIV 1000
+        FROM agent_task_step WHERE task_id IN
+        <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+          AND (step_type = 'TOOL' OR (step_type = 'MODEL' AND status = 'SUCCEEDED'
+               AND JSON_LENGTH(result_json->'$.message.toolCalls') > 0))
+        ORDER BY task_id, step_no, attempt_no
+    </select>
     <select id="flags" resultType="com.xq.miniagent.workbench.mapper.ConversationMapper$Flags">
         SELECT t.task_id, t.started,
                (EXISTS(SELECT 1 FROM agent_task_step s WHERE s.task_id = t.task_id AND s.step_type = 'TOOL'

@@ -13,6 +13,13 @@ import java.util.Optional;
 
 /** 管理外部调用的尝试行。条件更新返回受影响行数，调用方与任务状态在同一事务内核对。 */
 public interface TaskStepMapper extends BaseMapper<TaskStepEntity> {
+    /** 按数据库时间和已登记的全部尝试计量，覆盖恢复、重试与等待。 */
+    Consumption consumed(String taskId);
+
+    /** 受理至今秒数、已派发工具次数与累计 Token。 */
+    record Consumption(long seconds, long calls, long tokens) {
+    }
+
 
     /** 按步骤和尝试的序号返回公开记录，不读取请求、结果正文和核实理由。 */
     List<StepView> listSteps(@Param("taskId") String taskId);

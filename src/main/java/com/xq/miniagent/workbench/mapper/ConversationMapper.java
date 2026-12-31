@@ -1,6 +1,7 @@
 package com.xq.miniagent.workbench.mapper;
 
 import com.xq.miniagent.workbench.dto.SessionEditDTO;
+import com.xq.miniagent.workbench.vo.WorkspaceVO;
 import com.xq.miniagent.workbench.vo.WorkspaceVO.Hit;
 import com.xq.miniagent.workbench.vo.WorkspaceVO.Session;
 import org.apache.ibatis.annotations.Param;
@@ -24,6 +25,9 @@ public interface ConversationMapper {
 
     /** 对一页已授权任务统一读取是否曾尝试有副作用的操作及是否已领取。 */
     List<Flags> flags(@Param("ids") List<String> ids);
+
+    /** 仅对当前页已鉴权的任务批量投影说明和工具卡片，不查询具体参数。 */
+    List<WorkspaceVO.Activity> activity(@Param("ids") List<String> ids);
 
     /** 已持有归属锁时更新非空字段，保留续聊目标。 */
     int edit(@Param("id") String id, @Param("edit") SessionEditDTO edit);

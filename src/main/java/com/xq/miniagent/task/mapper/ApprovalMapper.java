@@ -10,6 +10,9 @@ import java.util.Set;
 
 /** 在归属、队列和任务锁内改变审批记录。申请与工具尝试分开保存。 */
 public interface ApprovalMapper extends BaseMapper<ApprovalEntity> {
+    /** 派发前以数据库时钟再次复核批准的有效期。 */
+    boolean valid(String approvalId);
+
 
     /** 只为新任务保存受理时的开关与归属。 */
     int bind(@Param("taskId") String taskId, @Param("caller") String caller, @Param("enabled") boolean enabled,

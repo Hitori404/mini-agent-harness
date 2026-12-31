@@ -22,7 +22,10 @@
     </select>
 
     <sql id="profile">
-        SELECT profile_id, display_name, endpoint, model_name, context_tokens, encrypted_key FROM agent_model_profile
+        SELECT profile_id, display_name, endpoint, model_name, context_tokens, encrypted_key,
+               COALESCE(c.streaming, FALSE), COALESCE(c.tools, TRUE),
+               COALESCE(c.images, FALSE), COALESCE(c.files, FALSE)
+        FROM agent_model_profile LEFT JOIN agent_model_capability c USING (profile_id)
     </sql>
     <select id="find" resultType="com.xq.miniagent.workbench.mapper.ModelMapper$Stored">
         <include refid="profile"/> WHERE profile_id = #{id}
@@ -35,6 +38,11 @@
         VALUES (#{id}, #{name}, #{url}, #{model}, #{contextTokens}, #{encryptedKey})
         ON DUPLICATE KEY UPDATE display_name = #{name}, endpoint = #{url}, model_name = #{model},
             context_tokens = #{contextTokens}, encrypted_key = #{encryptedKey}
+    </insert>
+    <insert id="saveCapabilities">
+        INSERT INTO agent_model_capability(profile_id, streaming, tools, images, files)
+        VALUES (#{id}, #{streaming}, #{tools}, #{images}, #{files})
+        ON DUPLICATE KEY UPDATE streaming = #{streaming}, tools = #{tools}, images = #{images}, files = #{files}
     </insert>
     <update id="activate">
         UPDATE agent_model_state SET active_id = #{id}, revision = revision + 1 WHERE singleton = 1

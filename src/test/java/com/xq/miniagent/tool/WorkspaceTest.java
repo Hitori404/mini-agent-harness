@@ -27,6 +27,22 @@ class WorkspaceTest {
     Path root;
     private ExampleRunResourceProvider provider;
 
+    @Test
+    @DisplayName("列举与搜索仅访问本会话，局部替换必须唯一且遵守最终文件字节数")
+    void editsOnlyUniqueText() {
+        Workspace files = new Workspace(root, "one");
+        new Workspace(root, "two").writeFile("plan.md", "其他会话");
+        files.writeFile("plan.md", "周一\n周二\n周二");
+        assertEquals(1, files.find("").size());
+        assertEquals(List.of(2, 3), files.find("周二").stream().map(Workspace.Match::line).toList());
+        assertEquals("周三\n周二\n周二", files.edited("plan.md", "周一", "周三"));
+        assertThrows(ToolFailure.class, () -> files.edited("plan.md", "周二", "周四"));
+        assertThrows(ToolFailure.class, () -> files.edited("plan.md", "周五", "周四"));
+        assertThrows(ToolFailure.class, () -> files.edited("plan.md", "周一", "x".repeat(65_536)));
+        assertThrows(ToolFailure.class, () -> files.edited("../plan.md", "周一", "周二"));
+        assertEquals("周一\n周二\n周二", files.readFile("plan.md"));
+    }
+
     @BeforeEach
     void setUp() throws IOException {
         root = root.toRealPath();

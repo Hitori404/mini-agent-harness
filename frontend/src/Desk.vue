@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
+  Paperclip,
   PanelLeft,
   PanelRight,
   SquarePen,
@@ -35,9 +36,14 @@ import {
 import type { Client } from './api'
 import { statusText, type Session, type Task, type Workspace } from './protocol'
 import Mark from './Mark.vue'
+import LiveAnswer from './LiveAnswer.vue'
+import Notebook from './Notebook.vue'
+import FilesPanel from './FilesPanel.vue'
 import TaskActions from './TaskActions.vue'
 import Details from './Details.vue'
 import Settings from './Settings.vue'
+import { useAttachments } from './useAttachments'
+import type { Message } from './protocol'
 import { useDesk } from './useDesk'
 const Answer = defineAsyncComponent(() => import('./Answer.vue'))
 const props = defineProps<{ api?: Client; info?: Workspace; dark: boolean }>()
@@ -54,6 +60,9 @@ const {
   archive,
   draft,
   skill,
+  services,
+  choices,
+  loadServices,
   sending,
   lost,
   error,
@@ -66,12 +75,61 @@ const {
   send,
   sync,
 } = useDesk(props.api)
+const { pending, items, bound, target, picker, pick, attach, download, refreshFiles, model } =
+  useAttachments(props.api, current, choices, error)
+// 队首受理后即可订阅，避免首片等到下一次会话轮询。后续排队项不提前占用连接。
+const head = computed(() =>
+  messages.value.find((m) => ['RUNNING', 'PENDING', 'WAITING_APPROVAL', 'UNKNOWN'].includes(m.task.status)),
+)
+const blocked = computed(
+  () =>
+    sending.value ||
+    !!lost.value ||
+    !!pending.value.length ||
+    (choices.value.files.length > 0 && choices.value.modelRevision === undefined),
+)
+function repeat(m: Message) {
+  if (!m.options?.files.length && !m.options?.services.length && !m.options?.python) {
+    void send(m)
+    return
+  }
+  if (blocked.value || m.task.status === 'UNKNOWN') return
+  if (!confirm('将原消息与附件放回输入框。请重新核对工具范围，重复执行可能产生外部影响。')) return
+  draft.value = m.message
+  skill.value = m.skill || ''
+  choices.value = {
+    budget: m.options.budget,
+    services: [],
+    files: [...m.options.files],
+    memory: false,
+    python: false,
+  }
+  void model()
+  void refreshFiles()
+}
+let following = true
+function onScroll() {
+  const box = feed.value
+  if (box) following = box.scrollHeight - box.clientHeight - box.scrollTop < 48
+}
+async function follow() {
+  if (!following) return
+  await nextTick()
+  if (following && feed.value) feed.value.scrollTop = feed.value.scrollHeight
+}
+watch(current, () => {
+  following = true
+})
 const left = ref(true),
   right = ref(true),
   tab = ref('执行详情'),
   settings = ref(false),
   menu = ref(''),
   skills = ref(false)
+const choosing = ref(false)
+watch([current, sending], () => {
+  choosing.value = false
+})
 const input = ref<HTMLTextAreaElement>(),
   searchInput = ref<HTMLInputElement>()
 const starters = [
@@ -129,6 +187,7 @@ function showDetails(id: string) {
 }
 function complete(task: Task) {
   if (focus.value?.task.taskId === task.taskId) focus.value.task = task
+  void refreshFiles()
   void sync()
 }
 function requestKey() {
@@ -150,6 +209,18 @@ function rename(s: Session) {
   if (title && title !== s.title) void edit(s.sessionId, { title })
   menu.value = ''
 }
+function closeSettings() {
+  settings.value = false
+  void loadServices()
+}
+function chooseTools() {
+  choosing.value = !choosing.value
+  skills.value = false
+  if (choosing.value) {
+    void loadServices()
+    void model()
+  }
+}
 function submit() {
   if (!props.api) {
     emit('key')
@@ -160,7 +231,7 @@ function submit() {
     return
   }
   skills.value = false
-  void send()
+  if (!blocked.value) void send()
 }
 function shortcut(e: KeyboardEvent) {
   if (e.key === 'Escape') {
@@ -302,7 +373,7 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
         </button>
       </header>
 
-      <div class="feed" ref="feed">
+      <div class="feed" ref="feed" @scroll="onScroll">
         <div v-if="!current" class="welcome">
           <div class="illustration">
             <svg viewBox="0 0 240 116" fill="none" aria-hidden="true">
@@ -361,6 +432,14 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
             <div class="bubble">
               <small v-if="m.skill">/{{ m.skill }}</small
               >{{ m.message }}
+              <button
+                v-for="file in items.filter((f) => m.options?.files.includes(f.id))"
+                :key="file.id"
+                class="attachment"
+                @click="download(file)"
+              >
+                <Paperclip />{{ file.name }} · {{ file.id.slice(0, 6) }}
+              </button>
             </div>
             <div class="agent-title">
               <Mark />Mini Agent
@@ -368,7 +447,37 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
                 {{ statusText(m.task) }} · #{{ m.task.sequenceNo }}
               </button>
             </div>
-            <Answer v-if="m.task.reply" :text="m.task.reply" />
+            <template v-for="(item, i) in m.activity" :key="i">
+              <details v-if="item.note" class="step-note">
+                <summary>中间说明</summary>
+                {{ item.note }}
+              </details>
+              <div v-if="item.tool" class="tool-card">
+                <Terminal /> <code>{{ item.tool }}</code> · {{ statusText(item) }}
+                <small v-if="item.durationMs != null">{{ item.durationMs }} ms</small>
+              </div>
+            </template>
+            <Answer
+              v-if="m.task.reply || m.task.partialReply"
+              :text="m.task.reply || m.task.partialReply || ''"
+            />
+            <LiveAnswer
+              v-else-if="
+                api && head === m && ['PENDING', 'RUNNING'].includes(m.task.status) && !m.task.stopRequested
+              "
+              :api="api"
+              :id="m.task.taskId"
+              @grow="follow"
+              @refresh="sync"
+            />
+            <button
+              v-for="item in items.filter((f) => f.task === m.task.taskId)"
+              :key="item.id"
+              class="attachment"
+              @click="download(item)"
+            >
+              下载 {{ item.name }} · {{ item.id.slice(0, 6) }}
+            </button>
             <p v-if="m.task.error" class="warning">{{ m.task.error }}</p>
             <p v-if="m.task.status === 'PENDING'" class="muted">
               {{ m.task.retryCount ? '等待下一次尝试' : '正在等待调度，前序任务结束后继续。' }}
@@ -380,7 +489,7 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
               :row="m"
               :resolution-enabled="!!info?.resolutionEnabled"
               :archived="!!active?.archived"
-              @repeat="send(m)"
+              @repeat="repeat(m)"
               @refresh="sync"
             />
           </article>
@@ -400,7 +509,28 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
         <div v-if="active?.archived" class="alert">
           此会话已归档。<button @click="edit(current, { archived: false })">恢复会话</button>
         </div>
-        <div class="composer" v-else>
+        <div
+          class="composer"
+          v-else
+          @dragover.prevent
+          @drop.prevent="!sending && !lost && pick($event.dataTransfer?.files)"
+        >
+          <div class="attachments" v-if="pending.length || choices.files.length">
+            <button class="attachment" v-for="item in pending" :key="item.key" @click="item.stop.abort()">
+              {{ item.name }} · {{ item.progress }}% 取消
+            </button>
+            <button
+              class="attachment"
+              v-for="id in choices.files"
+              :key="id"
+              :disabled="!!lost || sending"
+              @click="choices.files = choices.files.filter((f) => f !== id)"
+            >
+              {{ items.find((f) => f.id === id)?.name }} · {{ id.slice(0, 6) }}<X />
+            </button>
+            <small v-if="target">发送后将完整原件交给 {{ target.name }}</small>
+            <button v-else @click="model">重新读取模型</button>
+          </div>
           <textarea
             ref="input"
             rows="2"
@@ -417,6 +547,23 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
             "
           />
           <div class="between">
+            <input
+              hidden
+              type="file"
+              multiple
+              ref="picker"
+              aria-label="上传原件"
+              @change="pick(picker?.files)"
+            />
+            <button
+              v-if="api"
+              :disabled="!!lost || sending"
+              class="icon"
+              aria-label="添加附件"
+              @click="picker?.click()"
+            >
+              <Paperclip />
+            </button>
             <div class="relative" @click.stop>
               <button class="skill" :class="{ active: skill }" @click="skills = !skills">
                 <Command />{{ skill || '技能' }}<component :is="skills ? ChevronUp : ChevronDown" />
@@ -430,13 +577,36 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
                 <small v-if="!options.length">{{ api ? '暂无匹配的技能' : '填写个人密钥后可用' }}</small>
               </div>
             </div>
+            <div v-if="api" class="relative" @click.stop>
+              <button class="skill" :disabled="!!lost || sending" @click="chooseTools">
+                {{ { QUICK: '快速', STANDARD: '标准', COMPLEX: '复杂' }[choices.budget] }}
+                · 工具{{ choices.services.length ? ' (' + choices.services.length + ')' : '' }}
+                <component :is="choosing ? ChevronUp : ChevronDown" />
+              </button>
+              <div class="menu skills scope" v-if="choosing">
+                <h4>仅对本条消息生效</h4>
+                <label
+                  >执行预算
+                  <select v-model="choices.budget" aria-label="执行预算">
+                    <option value="QUICK">快速 · 8 轮</option>
+                    <option value="STANDARD">标准 · 16 轮</option>
+                    <option value="COMPLEX">复杂 · 32 轮</option>
+                  </select>
+                </label>
+                <label><input type="checkbox" v-model="choices.memory" />召回个人记忆</label>
+                <label v-if="target?.python"
+                  ><input type="checkbox" v-model="choices.python" />离线 Python 分析</label
+                >
+                <label v-for="item in services" :key="item.revision">
+                  <input type="checkbox" v-model="choices.services" :value="item.revision" />
+                  {{ item.name }} <small>{{ item.kind }}</small>
+                </label>
+                <small>时间与会话文本可读，写入与外部调用需逐次批准。</small>
+                <button @click="choosing = false">完成选择</button>
+              </div>
+            </div>
             <span class="key-hint ml-auto">Shift + Enter 换行</span>
-            <button
-              class="send"
-              aria-label="发送消息"
-              @click="submit"
-              :disabled="!draft.trim() || sending || !!lost"
-            >
+            <button class="send" aria-label="发送消息" @click="submit" :disabled="!draft.trim() || blocked">
               <ArrowUp />
             </button>
           </div>
@@ -452,15 +622,23 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
     <aside class="inspector" v-show="right">
       <header class="tabs">
         <button
-          v-for="name in ['执行详情', '会话记忆']"
+          v-for="name in ['执行详情', '会话记忆', '文件']"
           :key="name"
           @click="tab = name"
           :class="{ chosen: tab === name }"
         >
-          <component :is="name === '执行详情' ? Activity : BrainCircuit" />{{ name }}
+          <component :is="name === '执行详情' ? Activity : name === '文件' ? Files : BrainCircuit" />{{
+            name
+          }}
         </button>
       </header>
       <div class="inspector-body" v-show="tab === '执行详情'">
+        <Notebook
+          v-if="api && focus"
+          :key="'plan-' + focus.task.taskId"
+          :api="api"
+          :task="focus.task.taskId"
+        />
         <Details
           v-if="focus && api"
           :key="focus.task.taskId"
@@ -475,7 +653,22 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
           <p>发送消息后，在这里查看执行进度、<br />工具调用和 Token 用量。</p>
         </div>
       </div>
+      <div class="inspector-body" v-if="tab === '文件'">
+        <FilesPanel v-if="current && api" :key="current" :api="api" :session="current" />
+        <div v-if="current && api" class="details">
+          <h3>附件与成果</h3>
+          <button @click="refreshFiles">刷新版本</button>
+          <div v-for="file in bound" :key="file.id">
+            <button class="attachment" @click="download(file)">
+              {{ file.name }} · {{ file.id.slice(0, 6) }}
+            </button>
+            <button :disabled="sending || !!lost" @click="attach(file.id)">引用</button>
+          </div>
+        </div>
+        <p v-else class="muted">选择会话后查看文件。</p>
+      </div>
       <div class="inspector-body" v-if="tab === '会话记忆'">
+        <Notebook v-if="api" :api="api" />
         <div v-if="current" class="details">
           <h3><Clock3 />历史摘要</h3>
           <p class="memory">{{ summary || '暂无摘要' }}</p>
@@ -496,7 +689,7 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
       :info="info"
       :dark="dark"
       :sessions="sessions"
-      @close="settings = false"
+      @close="closeSettings"
       @clear="emit('clear')"
       @theme="emit('theme')"
       @key="requestKey"

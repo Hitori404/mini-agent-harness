@@ -7,6 +7,7 @@ import com.xq.miniagent.tool.ExampleRunResourceProvider;
 import com.xq.miniagent.tool.ExampleRunResourceProvider.WritePreview;
 import com.xq.miniagent.tool.ToolArguments;
 import com.xq.miniagent.tool.ToolIdentity;
+import com.xq.miniagent.workbench.service.AnalysisService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
@@ -34,6 +35,7 @@ final class ApprovalPreviewer {
     private final ExampleRunResourceProvider resources;
     private final ObjectMapper mapper;
     private final CheckpointCodec codec;
+    private final AnalysisService analysis;
 
     /** 只保存摘要及校验值，完整预览仅用于当前请求。 */
     record Preview(String summary, String fingerprint, ApprovalPreviewVO view) {
@@ -45,6 +47,14 @@ final class ApprovalPreviewer {
             throw new IllegalArgumentException("缺少工具身份。");
         }
         requireSafe(state.Call().name());
+        if ("execute_python".equals(identity.originalName()) && identity.serviceId() == null
+                && state.request().options() != null && state.request().options().python()) {
+            analysis.validate(state.Call().argumentsJson(), state.request().options().files());
+            ObjectNode args = new ToolArguments(mapper).parse(state.Call().argumentsJson());
+            ApprovalPreviewVO view = new ApprovalPreviewVO(null, null, null, null, "离线 Python",
+                    "在一次性禁网实例中读取所列版本，产物均新建版本。请审阅全部代码。", args);
+            return new Preview("运行离线分析", fingerprint(state, attempt, view), view);
+        }
         if (identity.serviceId() != null) {
             requireSafe(identity.originalName());
             requireSafe(identity.definition().description());
@@ -54,10 +64,11 @@ final class ApprovalPreviewer {
                     identity.definition().description(), arguments);
             return new Preview("调用远端工具", fingerprint(state, attempt, view), view);
         }
-        if (!"write_file".equals(identity.originalName())) {
+        if (!"write_file".equals(identity.originalName()) && !"edit_file".equals(identity.originalName())) {
             throw new IllegalArgumentException("不支持的工具。");
         }
-        WritePreview file = resources.previewWrite(state.request().sessionId(), state.Call().argumentsJson());
+        WritePreview file = resources.previewWrite(state.request().sessionId(), state.Call().name(),
+                state.Call().argumentsJson());
         requireSafe(file.path());
         requireSafe(file.content());
         String original = file.original();

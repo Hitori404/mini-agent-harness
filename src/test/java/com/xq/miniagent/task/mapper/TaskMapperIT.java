@@ -4,6 +4,8 @@ import com.xq.miniagent.agent.AgentRequest;
 import com.xq.miniagent.task.TaskRecord;
 import com.xq.miniagent.task.convert.TaskPersistenceConverter;
 import com.xq.miniagent.task.entity.TaskEntity;
+import com.xq.miniagent.workbench.mapper.VersionMapper;
+import com.xq.miniagent.workbench.mapper.VersionMapper.Version;
 import lombok.RequiredArgsConstructor;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -21,6 +23,7 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.sql.SQLException;
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
@@ -42,6 +45,7 @@ class TaskMapperIT {
     private final PlatformTransactionManager transactionManager;
     private final JdbcTemplate jdbc;
     private final TaskMapper tasks;
+    private final VersionMapper versions;
     private final SessionOwnerMapper owners;
     private final TaskPersistenceConverter converter;
     private final ObjectMapper json;
@@ -64,6 +68,39 @@ class TaskMapperIT {
     void removeFixture() {
         tasks.deleteById(taskId);
         owners.deleteById(sessionId);
+    }
+
+    @Test
+    @DisplayName("A03 过期清理不能与受理跨过同一把行锁，已绑定文件不按暂存期限删除")
+    void preservesBoundFiles() {
+        String expired = UUID.randomUUID().toString();
+        String selected = UUID.randomUUID().toString();
+        String backdate = "UPDATE agent_file_version SET created_at = NOW() - INTERVAL 25 HOUR WHERE version_id = ?";
+        for (String id : List.of(expired, selected)) {
+            versions.insert("tester", new Version(id, "测试.txt", 1, "0".repeat(64), null));
+        }
+        try {
+            jdbc.update(backdate, expired);
+            assertEquals(List.of(), versions.lock("tester", List.of(expired)));
+            assertEquals(1, versions.expire(expired));
+            assertEquals(0, versions.bind(expired, sessionId));
+            assertEquals(1, versions.remove(expired));
+            TransactionTemplate other = new TransactionTemplate(transactionManager);
+            other.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            new TransactionTemplate(transactionManager).executeWithoutResult(tx -> {
+                assertEquals(1, versions.lock("tester", List.of(selected)).size());
+                other.executeWithoutResult(inner -> assertThrows(DataAccessException.class, () ->
+                        jdbc.queryForObject("SELECT version_id FROM agent_file_version "
+                                + "WHERE version_id = ? FOR UPDATE NOWAIT", String.class, selected)));
+                assertEquals(1, versions.bind(selected, sessionId));
+            });
+            jdbc.update(backdate, selected);
+            assertEquals(0, versions.expire(selected));
+            assertEquals(0, versions.remove(selected));
+            assertEquals(1, versions.files("tester", sessionId).size());
+        } finally {
+            jdbc.update("DELETE FROM agent_file_version WHERE version_id IN (?, ?)", expired, selected);
+        }
     }
 
     @Test

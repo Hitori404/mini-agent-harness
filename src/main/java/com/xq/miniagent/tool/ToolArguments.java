@@ -59,4 +59,67 @@ public final class ToolArguments {
         }
         throw new ToolFailure("工具参数必须是 JSON 对象");
     }
+
+    /** 执行本轮第一项之前验证整批调用。无参数的本地工具也必须传入空对象。 */
+    public void validate(ToolDefinition definition, String arguments) {
+        check(parse(definition.parametersJson()), parse(arguments), 0);
+    }
+
+    private void check(JsonNode schema, JsonNode value, int depth) {
+        if (depth > 20 || !schema.isObject() || !matchesType(schema.path("type").stringValue(""), value)
+                || schema.has("enum") && !contains(schema.get("enum"), value)
+                || schema.has("const") && !schema.get("const").equals(value)) {
+            throw new ToolFailure("参数与工具定义不一致");
+        }
+        if (value.isObject()) {
+            for (JsonNode field : schema.path("required")) {
+                if (!value.has(field.stringValue(""))) {
+                    throw new ToolFailure("工具缺少必填参数");
+                }
+            }
+            JsonNode properties = schema.path("properties");
+            for (String field : value.propertyNames()) {
+                if (properties.has(field)) {
+                    check(properties.get(field), value.get(field), depth + 1);
+                } else if (schema.path("additionalProperties").isObject()) {
+                    check(schema.get("additionalProperties"), value.get(field), depth + 1);
+                } else if (!schema.path("additionalProperties").booleanValue(true)) {
+                    throw new ToolFailure("工具包含未声明参数");
+                }
+            }
+        } else if (value.isArray() && schema.has("items")) {
+            for (JsonNode item : value) {
+                check(schema.get("items"), item, depth + 1);
+            }
+        }
+        if (value.isString() && (value.stringValue().length() > schema.path("maxLength").intValue(Integer.MAX_VALUE)
+                || value.stringValue().length() < schema.path("minLength").intValue(0))
+                || value.isNumber() && (value.doubleValue() < schema.path("minimum").doubleValue(-Double.MAX_VALUE)
+                || value.doubleValue() > schema.path("maximum").doubleValue(Double.MAX_VALUE))) {
+            throw new ToolFailure("工具参数超出范围");
+        }
+    }
+
+    private boolean matchesType(String type, JsonNode node) {
+        return switch (type) {
+            case "" -> true;
+            case "object" -> node.isObject();
+            case "array" -> node.isArray();
+            case "string" -> node.isString();
+            case "integer" -> node.isIntegralNumber();
+            case "number" -> node.isNumber();
+            case "boolean" -> node.isBoolean();
+            case "null" -> node.isNull();
+            default -> false;
+        };
+    }
+
+    private boolean contains(JsonNode values, JsonNode value) {
+        for (JsonNode item : values) {
+            if (item.equals(value)) {
+                return true;
+            }
+        }
+        return false;
+    }
 }

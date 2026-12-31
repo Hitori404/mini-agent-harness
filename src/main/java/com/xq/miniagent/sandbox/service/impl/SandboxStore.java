@@ -20,6 +20,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 /** 管理沙箱短事务。远端调用和文件内容的准备都在事务外，锁顺序沿用归属、队列、任务、尝试。 */
@@ -87,7 +88,7 @@ final class SandboxStore {
                     || !lease.getSandboxId().equals(current.getSandboxId())
                     || current.hasReceipt(attempt)
                     || state == null || !state.started() || state.phase() != RunState.Phase.EXECUTE_TOOL
-                    || !"write_file".equals(state.Call().name()) || !attempt.equals(state.ExecutionContext())
+                    || !Set.of("write_file", "edit_file").contains(state.Call().name()) || !attempt.equals(state.ExecutionContext())
                     || !arguments.equals(state.Call().argumentsJson())
                     || !"RUNNING".equals(steps.lockStatus(StepAttempt.of(state)))) {
                 throw new UnknownToolOutcome();

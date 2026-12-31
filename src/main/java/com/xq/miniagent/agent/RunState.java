@@ -1,6 +1,7 @@
 package com.xq.miniagent.agent;
 
 import com.xq.miniagent.model.ChatMessage;
+import com.xq.miniagent.model.ChatModel;
 import com.xq.miniagent.model.ModelReply;
 import com.xq.miniagent.session.CompletedTurn;
 import com.xq.miniagent.session.ContextSnapshot;
@@ -9,6 +10,7 @@ import com.xq.miniagent.tool.ToolCall;
 import com.xq.miniagent.tool.ToolDefinition;
 import com.xq.miniagent.tool.ToolExecutionContext;
 import com.xq.miniagent.tool.ToolIdentity;
+import com.xq.miniagent.tool.ToolRegistry;
 import com.xq.miniagent.tool.ToolResult;
 import lombok.AccessLevel;
 import lombok.Builder;
@@ -33,6 +35,11 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
                        long inputTokens, long outputTokens, boolean estimated, boolean unconfirmedCost) {
 
     static final int MAX_MODEL_ROUNDS = 8;
+
+    /** 仅显式启用新协议时使用消息预算，旧检查点固定八轮。 */
+    public int roundLimit() {
+        return request.options() == null ? MAX_MODEL_ROUNDS : request.options().budget().rounds();
+    }
 
     /** 准备资源之后可暂停的三个位置。 */
     public enum Phase {
@@ -72,9 +79,30 @@ public record RunState(String taskId, AgentRequest request, AgentOptions options
                 .build();
     }
 
+    /** 新工作台每轮只在已选且仍有效的目录中按输入余量缩减定义，登记过的重试保持原输入。 */
+    RunState narrow(ToolRegistry registry, ChatModel model) {
+        if (request.options() == null || phase != Phase.CALL_MODEL || started || round >= roundLimit()) {
+            return this;
+        }
+        List<ToolDefinition> selected = new ArrayList<>();
+        long allowance = options.contextTokens() / 2;
+        for (ToolDefinition definition : definitions) {
+            ToolIdentity identity = identities.get(definition.name());
+            if (identity == null || !registry.matchesApproval(identity)) {
+                continue;
+            }
+            long cost = model.EstimateInput(List.of(), List.of(definition));
+            if (cost <= allowance) {
+                selected.add(definition);
+                allowance -= cost;
+            }
+        }
+        return selected.equals(definitions) ? this : toBuilder().definitions(List.copyOf(selected)).build();
+    }
+
     /** 返回本轮可见定义。最后一轮只接受文本。 */
     public List<ToolDefinition> AvailableTools() {
-        return round == MAX_MODEL_ROUNDS ? List.of() : definitions;
+        return round >= roundLimit() ? List.of() : definitions;
     }
 
     /** 仅在执行工具阶段读取下一项调用，调用顺序由模型回复固定。 */
