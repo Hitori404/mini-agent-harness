@@ -95,6 +95,17 @@ final class Workspace {
         return publish(path, content, Runnable::run);
     }
 
+    /** 审批与最终替换共用同一套路径和 UTF-8 校验。只有确认不存在时才能按新建展示。 */
+    String readOriginal(String path) {
+        try {
+            return readText(sessionFile(path), MAX_FILE_SIZE_BYTES);
+        } catch (NoSuchFileException missing) {
+            return null;
+        } catch (IOException failure) {
+            throw new ToolFailure("无法安全读取写入前的内容");
+        }
+    }
+
     /** 派发前检查路径、链接、编码与上限，不创建目录或文件。 */
     void validateWrite(String path, String content) {
         Path file = sessionFile(path);

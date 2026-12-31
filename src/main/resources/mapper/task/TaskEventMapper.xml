@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.miniagent.task.mapper.TaskEventMapper">
+    <!-- 任务行在业务写入中已锁定。计数器不依赖快照读、全局自增值或订阅者数量。 -->
+    <insert id="advance">
+        INSERT INTO agent_task_policy(task_id, last_event_id) VALUES (#{taskId}, 1)
+        ON DUPLICATE KEY UPDATE last_event_id = last_event_id + 1
+    </insert>
+
+    <insert id="append">
+        INSERT INTO agent_task_event(task_id, event_id, event_type, status, message, round_no,
+                                     step_no, attempt_no, tool_name, approval_id, duration_ms, usage_json)
+        SELECT t.task_id, p.last_event_id, #{eventType}, t.status, #{message}, #{roundNo},
+               #{stepNo}, #{attemptNo}, #{toolName},
+               COALESCE(#{approvalId}, (SELECT a.approval_id FROM agent_task_approval a
+                   WHERE a.task_id = t.task_id AND a.step_no = #{stepNo} AND a.attempt_no = #{attemptNo}
+                     AND a.approval_status = 'APPROVED' ORDER BY a.request_no DESC LIMIT 1)),
+               CASE WHEN #{eventType} IN ('TASK_SUCCEEDED','TASK_FAILED','TASK_CANCELLED')
+                    THEN TIMESTAMPDIFF(MICROSECOND, t.created_at, CURRENT_TIMESTAMP(6)) DIV 1000
+                    WHEN s.finished_at IS NOT NULL
+                    THEN TIMESTAMPDIFF(MICROSECOND, s.started_at, s.finished_at) DIV 1000 END,
+               #{usageJson}
+        FROM agent_task t JOIN agent_task_policy p ON p.task_id = t.task_id
+        LEFT JOIN agent_task_step s ON s.task_id = t.task_id AND s.step_no = #{stepNo} AND s.attempt_no = #{attemptNo}
+        WHERE t.task_id = #{taskId}
+    </insert>
+
+    <select id="firstClaim" resultType="boolean">
+        SELECT NOT started FROM agent_task WHERE task_id = #{taskId} FOR UPDATE
+    </select>
+
+    <select id="totals" resultType="com.xq.miniagent.task.mapper.TaskEventMapper$Totals">
+        SELECT SUM(s.input_tokens), SUM(s.output_tokens), COALESCE(MAX(s.estimated), FALSE),
+               MAX(t.unconfirmed_cost)
+        FROM agent_task t LEFT JOIN agent_task_step s ON s.task_id = t.task_id AND s.step_type = 'MODEL'
+        WHERE t.task_id = #{taskId}
+    </select>
+
+    <sql id="owned">
+        FROM agent_task t
+        JOIN agent_session_owner o ON o.session_id = t.session_id
+        LEFT JOIN agent_task_policy p ON p.task_id = t.task_id
+        WHERE t.task_id = #{taskId} AND o.owner_id = #{caller}
+          AND (p.approval_enabled IS NOT TRUE OR p.submitted_by = o.owner_id)
+    </sql>
+
+    <select id="cursor" resultType="com.xq.miniagent.task.mapper.TaskEventMapper$Cursor">
+        SELECT t.task_id, COALESCE(p.last_event_id, 0) AS latest,
+               t.status IN ('SUCCEEDED', 'FAILED', 'CANCELLED') AS terminal
+        <include refid="owned"/>
+    </select>
+
+    <select id="page" resultType="com.xq.miniagent.task.mapper.TaskEventMapper$Row">
+        SELECT task_id, event_id, event_type, occurred_at, status, message, round_no, step_no, attempt_no,
+               tool_name, approval_id, duration_ms, usage_json
+        FROM agent_task_event
+        WHERE task_id = #{taskId} AND event_id > #{after}
+          AND EXISTS (SELECT 1 <include refid="owned"/>)
+        ORDER BY event_id LIMIT 32
+    </select>
+</mapper>

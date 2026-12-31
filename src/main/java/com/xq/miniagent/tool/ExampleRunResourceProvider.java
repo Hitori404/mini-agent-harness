@@ -4,6 +4,7 @@ import com.xq.miniagent.sandbox.SandboxLease;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -41,6 +42,21 @@ public class ExampleRunResourceProvider implements RunResourceProvider, SessionD
     private Workspace workspaceFor(String sessionId) {
         String sessionKey = HexFormat.of().formatHex(sessionId.getBytes(StandardCharsets.UTF_8));
         return new Workspace(workspaceRoot, sessionKey);
+    }
+
+    /** 只读生成原文和拟写入内容，复用实际工具的参数和工作区校验，失败时不创建文件。 */
+    public WritePreview previewWrite(String sessionId, String argumentsJson) {
+        Workspace workspace = workspaceFor(sessionId);
+        WriteFileTool tool = new WriteFileTool(new ToolArguments(objectMapper), workspace);
+        ObjectNode arguments = tool.validate(argumentsJson);
+        String path = arguments.get("path").stringValue();
+        String content = arguments.get("content").stringValue();
+        workspace.validateWrite(path, content);
+        return new WritePreview(path, workspace.readOriginal(path), content);
+    }
+
+    /** 会话内相对路径 path、可为空的原文 original 和完整新内容 content，仅读取时使用。 */
+    public record WritePreview(String path, String original, String content) {
     }
 
     /** 用 sessionId 确定文件目录，读取指定 skill 并返回本次任务的资源。 */

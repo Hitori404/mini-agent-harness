@@ -29,6 +29,7 @@ public class StepJournalServiceImpl implements StepJournalService {
     private final TaskPersistenceConverter converter;
     private final CheckpointCodec codec;
     private final ObjectMapper mapper;
+    private final TaskEventWriter events;
 
     /** {@inheritDoc} 恢复和重试沿用普通读取，不提前获取任务行锁。 */
     @Override
@@ -58,6 +59,11 @@ public class StepJournalServiceImpl implements StepJournalService {
         }
         if (tasks.saveCheckpoint(state.taskId(), state.phase().name(), json) != 1) {
             throw new BusinessException(TaskErrorCode.NOT_RUNNING);
+        }
+        if (state.started()) {
+            events.started(state);
+        } else {
+            events.completed(previous, state);
         }
     }
 

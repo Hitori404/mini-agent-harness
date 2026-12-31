@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.xq.miniagent.task.mapper.ApprovalMapper">
+    <insert id="bind">
+        INSERT INTO agent_task_policy(task_id, submitted_by, approval_enabled, approval_timeout_micros)
+        VALUES (#{taskId}, #{caller}, #{enabled}, #{timeoutMicros})
+    </insert>
+
+    <sql id="columns">
+        request_no, approval_id, task_id, owner_id, round_no, step_no, attempt_no, tool_name,
+        summary, fingerprint, approval_status, requested_at, deadline, decision, decided_by,
+        reason, decided_at, invalidated_at, invalid_reason
+    </sql>
+
+    <select id="listOwned" resultType="com.xq.miniagent.task.entity.ApprovalEntity">
+        SELECT <include refid="columns"/> FROM agent_task_approval a
+        WHERE task_id = #{taskId} AND owner_id = #{owner}
+        <if test="id != null">AND approval_id = #{id}</if>
+        AND EXISTS (SELECT 1 FROM agent_task t JOIN agent_session_owner o ON o.session_id = t.session_id
+                    WHERE t.task_id = a.task_id AND o.owner_id = a.owner_id)
+        ORDER BY request_no
+    </select>
+
+    <!-- 首个一致性读在锁定任务行之后。避免空历史上的间隙锁阻塞其他会话同时申请。 -->
+    <select id="latest" resultType="com.xq.miniagent.task.entity.ApprovalEntity">
+        SELECT <include refid="columns"/> FROM agent_task_approval
+        WHERE task_id = #{taskId} ORDER BY request_no DESC LIMIT 1
+    </select>
+
+    <insert id="request">
+        INSERT INTO agent_task_approval (approval_id, task_id, owner_id, round_no, step_no, attempt_no,
+                                         tool_name, summary, fingerprint, deadline)
+        SELECT #{id}, task_id, submitted_by, #{state.round}, #{state.step}, #{state.attempt},
+               #{toolName}, #{summary}, #{fingerprint},
+               TIMESTAMPADD(MICROSECOND, approval_timeout_micros, CURRENT_TIMESTAMP(6))
+        FROM agent_task_policy WHERE task_id = #{state.taskId} AND approval_enabled
+    </insert>
+
+    <update id="invalidate">
+        UPDATE agent_task_approval
+        SET approval_status = 'INVALIDATED', invalidated_at = CURRENT_TIMESTAMP(6), invalid_reason = #{reason}
+        WHERE approval_id = #{id} AND approval_status IN ('APPROVED', 'WAITING')
+          AND NOT EXISTS (SELECT 1 FROM agent_task_step s WHERE s.task_id = agent_task_approval.task_id
+                          AND s.step_no = agent_task_approval.step_no AND s.attempt_no = agent_task_approval.attempt_no)
+    </update>
+
+    <update id="settle">
+        UPDATE agent_task_approval
+        SET approval_status = #{status}, decision = #{decision}, decided_by = #{caller},
+            reason = #{reason}, decided_at = CURRENT_TIMESTAMP(6)
+        WHERE approval_id = #{id} AND approval_status = 'WAITING'
+        <choose>
+            <when test="status == 'EXPIRED'">AND deadline &lt;= CURRENT_TIMESTAMP(6)</when>
+            <otherwise>AND deadline > CURRENT_TIMESTAMP(6)</otherwise>
+        </choose>
+    </update>
+
+    <update id="transition">
+        UPDATE agent_task
+        SET status = #{after}, error_message = #{error},
+            failure_kind = IF(#{after} = 'FAILED', 'APPROVAL', NULL), next_retry_at = CURRENT_TIMESTAMP(6)
+        WHERE task_id = #{taskId} AND status = #{before}
+    </update>
+
+    <select id="listDue" resultType="string">
+        SELECT t.task_id
+        FROM agent_session_queue q JOIN agent_task t ON t.task_id = q.head_task_id
+        JOIN agent_task_policy p ON p.task_id = t.task_id
+        LEFT JOIN agent_session_owner o ON o.session_id = t.session_id
+        LEFT JOIN agent_task_approval a ON a.waiting_task = t.task_id
+        WHERE p.approval_enabled AND t.status IN ('WAITING_APPROVAL', 'PENDING')
+          AND (a.deadline &lt;= CURRENT_TIMESTAMP(6) OR o.owner_id IS NULL OR o.owner_id != p.submitted_by
+            <choose>
+                <when test="owners != null and !owners.isEmpty()">
+                    OR p.submitted_by NOT IN
+                    <foreach collection="owners" item="owner" open="(" separator="," close=")">#{owner}</foreach>
+                </when>
+                <otherwise>OR 1 = 1</otherwise>
+            </choose>)
+        LIMIT 32
+    </select>
+</mapper>

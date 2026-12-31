@@ -7,8 +7,10 @@ import com.xq.miniagent.task.StepView;
 import com.xq.miniagent.task.TaskRecord;
 import com.xq.miniagent.task.TaskSubmission;
 import com.xq.miniagent.task.enums.TaskErrorCode;
+import com.xq.miniagent.task.enums.TaskEventType;
 import com.xq.miniagent.task.mapper.TaskMapper;
 import com.xq.miniagent.task.mapper.TaskStepMapper;
+import com.xq.miniagent.task.service.ApprovalService;
 import com.xq.miniagent.task.service.TaskQueueService;
 import com.xq.miniagent.task.service.TaskService;
 import lombok.RequiredArgsConstructor;
@@ -27,6 +29,8 @@ public class TaskServiceImpl implements TaskService {
     private final TaskStepMapper steps;
     private final TaskQueueService queue;
     private final TaskWaiter waiter;
+    private final ApprovalService approvals;
+    private final TaskEventWriter events;
 
     /** {@inheritDoc} */
     @Override
@@ -83,11 +87,15 @@ public class TaskServiceImpl implements TaskService {
     @Transactional(rollbackFor = Exception.class)
     public TaskRecord cancel(String taskId, String caller) {
         TaskRecord task = getOwned(taskId, caller);
+        if ("WAITING_APPROVAL".equals(task.status())) {
+            return approvals.cancel(task, caller);
+        }
         // CHAR 列比较可能忽略路径末尾的空格。锁内判断和条件更新都使用通过归属校验的实际编号。
         boolean head = queue.isHead(task.sessionId(), task.taskId());
         if (tasks.cancel(task.taskId()) != 1) {
             throw new BusinessException(TaskErrorCode.NOT_CANCELLABLE);
         }
+        events.terminal(task.taskId(), TaskEventType.TASK_CANCELLED, null);
         if (head) {
             queue.advance(task);
         }

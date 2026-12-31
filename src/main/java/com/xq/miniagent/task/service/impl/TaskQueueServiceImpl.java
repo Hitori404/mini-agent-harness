@@ -3,9 +3,12 @@ package com.xq.miniagent.task.service.impl;
 import com.xq.miniagent.agent.AgentRequest;
 import com.xq.miniagent.common.exception.BusinessException;
 import com.xq.miniagent.common.exception.CommonErrorCode;
+import com.xq.miniagent.task.TaskProgressSettings;
 import com.xq.miniagent.task.TaskRecord;
 import com.xq.miniagent.task.convert.TaskPersistenceConverter;
 import com.xq.miniagent.task.enums.TaskErrorCode;
+import com.xq.miniagent.task.enums.TaskEventType;
+import com.xq.miniagent.task.mapper.ApprovalMapper;
 import com.xq.miniagent.task.mapper.SessionOwnerMapper;
 import com.xq.miniagent.task.mapper.SessionQueueMapper;
 import com.xq.miniagent.task.mapper.TaskMapper;
@@ -29,6 +32,9 @@ public class TaskQueueServiceImpl implements TaskQueueService {
     private final SessionDirectory directories;
     private final TaskPersistenceConverter converter;
     private final ObjectMapper mapper;
+    private final ApprovalMapper approvals;
+    private final TaskEventWriter events;
+    private final TaskProgressSettings settings;
 
     /** {@inheritDoc} 判重必须在锁内进行，重复请求不占用新序号。 */
     @Override
@@ -45,13 +51,18 @@ public class TaskQueueServiceImpl implements TaskQueueService {
         if (key != null) {
             TaskRecord previous = tasks.findByKey(sessionId, key);
             if (previous != null) {
+                if (previous.approvalEnabled() && !caller.equals(previous.submittedBy())) {
+                    throw new BusinessException(TaskErrorCode.NOT_FOUND);
+                }
                 return verifyDuplicate(previous, request);
             }
         }
         String taskId = UUID.randomUUID().toString();
         tasks.insert(converter.toPendingTask(taskId, traceId, sessionId, sequence, key,
                 mapper.writeValueAsString(request)));
+        approvals.bind(taskId, caller, settings.approvalEnabled(), settings.approvalTimeout().toNanos() / 1000);
         queues.append(sessionId, taskId);
+        events.task(taskId, TaskEventType.TASK_ACCEPTED);
         return getTask(taskId);
     }
 

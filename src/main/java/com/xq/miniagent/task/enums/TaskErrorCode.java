@@ -42,7 +42,9 @@ public enum TaskErrorCode implements ErrorCode {
     /** 请求中的操作编号或尝试编号已过期。 */
     STALE_RESOLUTION(20016, "待核实的操作或尝试已改变。"),
     /** 并发核实只有首个成功提交的决定生效。 */
-    ALREADY_RESOLVED(20017, "该操作已核实。");
+    ALREADY_RESOLVED(20017, "该操作已核实。"),
+    /** 仅允许处理当前未过期、未作决定的申请。 */
+    STALE_APPROVAL(20018, "审批已处理、失效或到期。");
 
     private final int code;
     private final String message;

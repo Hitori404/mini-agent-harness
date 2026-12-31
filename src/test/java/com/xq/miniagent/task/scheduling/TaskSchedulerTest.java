@@ -10,6 +10,7 @@ import com.xq.miniagent.sandbox.service.SessionSandboxService;
 import com.xq.miniagent.tool.ExampleRunResourceProvider;
 import com.xq.miniagent.common.logging.TraceContext;
 import com.xq.miniagent.task.TaskRecord;
+import com.xq.miniagent.task.service.ApprovalService;
 import com.xq.miniagent.task.service.StepJournalService;
 import com.xq.miniagent.task.service.TaskExecutionService;
 import com.xq.miniagent.task.service.TaskRecoveryService;
@@ -43,7 +44,7 @@ class TaskSchedulerTest {
     private final ReActAgent agent = mock(ReActAgent.class);
     private final TaskScheduler scheduler = new TaskScheduler(execution, mock(TaskRecoveryService.class), retry,
             mock(StepJournalService.class), agent, new ObjectMapper(),
-            mock(SessionSandboxService.class), mock(ExampleRunResourceProvider.class));
+            mock(SessionSandboxService.class), mock(ExampleRunResourceProvider.class), mock(ApprovalService.class));
 
     @Test
     @DisplayName("提交故障只暂停任务，日志保留受理编号和任务编号且不泄露底层消息")

@@ -89,7 +89,7 @@ public class TaskController {
         return new TaskHistoryVO(TraceContext.traceId(), page);
     }
 
-    /** 取消尚未领取的本人任务，已开始时返回冲突。 */
+    /** 取消尚未领取或等待本人审批的任务，等待重试和执行中返回冲突。 */
     @PostMapping("/tasks/{taskId}/cancel")
     public TaskVO cancel(@RequestHeader(value = CREDENTIAL_HEADER, defaultValue = "") String credential,
                          @PathVariable String taskId) {

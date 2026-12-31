@@ -4,6 +4,7 @@ import com.xq.miniagent.agent.RunState;
 import com.xq.miniagent.common.exception.BusinessException;
 import com.xq.miniagent.task.TaskRecord;
 import com.xq.miniagent.task.enums.TaskErrorCode;
+import com.xq.miniagent.task.enums.TaskEventType;
 import com.xq.miniagent.task.mapper.StepAttempt;
 import com.xq.miniagent.task.mapper.TaskMapper;
 import com.xq.miniagent.task.mapper.TaskRetryUpdate;
@@ -27,11 +28,13 @@ public class TaskRetryServiceImpl implements TaskRetryService {
     private final StepJournalService journal;
     private final int maxRetries;
     private final long delayMillis;
+    private final TaskEventWriter events;
 
     /** 重试上限不含首次尝试。超出原有配置范围时拒绝启动，避免退避乘法溢出。 */
     public TaskRetryServiceImpl(TaskMapper tasks, TaskStepMapper steps, TaskQueueService queue,
                                 StepJournalService journal, @Value("${agent.max-retries}") int maxRetries,
-                                @Value("${agent.retry-delay-ms}") long delayMillis) {
+                                @Value("${agent.retry-delay-ms}") long delayMillis, TaskEventWriter events) {
+        this.events = events;
         if (maxRetries < 0 || maxRetries > 20 || delayMillis < 0 || delayMillis > 86_400_000) {
             throw new IllegalArgumentException("重试次数或等待时间超出范围。");
         }
@@ -67,6 +70,7 @@ public class TaskRetryServiceImpl implements TaskRetryService {
         if (steps.markUnknown(attempt) != 1 || tasks.markUnknown(task.taskId()) != 1) {
             throw new BusinessException(TaskErrorCode.TOOL_ATTEMPT_HANDLED);
         }
+        events.resolution(state, null);
     }
 
     /** 已持有队列锁。费用按任务累计，步骤只记录这一次是否可能额外计费。 */
@@ -85,7 +89,10 @@ public class TaskRetryServiceImpl implements TaskRetryService {
             throw new BusinessException(TaskErrorCode.ALREADY_FINISHED);
         }
         if (exhausted) {
+            events.terminal(task.taskId(), TaskEventType.TASK_FAILED, null);
             queue.advance(task);
+        } else {
+            events.retry(state, delayMicros / 1000, unconfirmedCost);
         }
     }
 }

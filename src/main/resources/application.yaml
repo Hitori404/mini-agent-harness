@@ -28,6 +28,11 @@ logging:
     level: "%5p [traceId=%X{traceId:-} taskId=%X{taskId:-}]"
 
 agent:
+  approval:
+    enabled: ${AGENT_APPROVAL_ENABLED:false}
+    timeout: ${AGENT_APPROVAL_TIMEOUT:30m}
+  events:
+    heartbeat: ${AGENT_EVENTS_HEARTBEAT:15s}
   sandbox:
     url: ${AGENT_SANDBOX_URL:}
     key: ${AGENT_SANDBOX_KEY:}
